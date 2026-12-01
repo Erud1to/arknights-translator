@@ -21,6 +21,7 @@ from . import pack as pack_mod
 from . import textnorm as tn
 from . import engine as engine_mod
 from .engine import Engine
+from .news import NewsWindow
 from .overlay import Overlay
 from .resolver import Resolver
 
@@ -68,6 +69,10 @@ class App:
         self.cfg = config.load()
         self.root = tk.Tk()
         self.root.title("명일방주 번역 오버레이")
+        try:    # default= 라서 뒤에 뜨는 소식 창·팝업도 같은 아이콘을 쓴다
+            self.root.iconbitmap(default=config.ICON_PATH)
+        except tk.TclError:
+            pass        # 아이콘 파일이 없어도 앱은 켠다
         # 버튼·타이머 안에서 난 오류. exe 판은 콘솔이 없어 기록 파일에만 남는다
         self.root.report_callback_exception = self._on_ui_error
         theme.apply(self.root)
@@ -79,6 +84,7 @@ class App:
         self.updates: queue.Queue = queue.Queue()
         self.alerts: queue.Queue = queue.Queue()
         self._quota_win = None
+        self._news = None           # 소식·이벤트 창 (news.NewsWindow), 떠 있을 때만
         self.resolver = Resolver(self.cfg, config.DATA_DIR, log=self.log_lines.put)
         self.resolver.alert = lambda kind, info: self.alerts.put((kind, info))
         self.overlay = Overlay(self.root, self.cfg)
@@ -137,7 +143,22 @@ class App:
             self.cfg["panel_geometry"] = self.root.geometry()
 
     def _own_windows(self) -> set[int]:
-        return {self.root_hwnd, self.overlay.hwnd}
+        own = {self.root_hwnd, self.overlay.hwnd}
+        news = self._news
+        if news is not None and news.hwnd and news.capture_excluded:
+            # 캡처에 안 찍히는 창이라 게임 위에 떠 있어도 가린 창으로 세지 않는다. 캡처에서 못 뺐으면 '우리 창' 으로
+            # 치지 않아 게임이 가려진 것으로 보고 쉰다 (안 그러면 이 창의 중국어를 OCR 해 기계 번역한다)
+            own.add(news.hwnd)
+        return own
+
+    def open_news(self) -> None:
+        """소식·이벤트 창. 하나만 띄우고, 이미 떠 있으면 앞으로 가져온다."""
+        if self._news is not None:
+            self._news.lift()
+            return
+        def closed():
+            self._news = None
+        self._news = NewsWindow(self.root, self.cfg, self.resolver, config.DATA_DIR, on_close=closed)
 
     # ------------------------------------------------------------------- 화면
     def _build_ui(self) -> None:
@@ -160,11 +181,14 @@ class App:
         self.stat_var = tk.StringVar()
         ttk.Label(head, textvariable=self.stat_var, style="Muted.TLabel").pack(anchor="w", padx=16, pady=(4, 0))
         row = ttk.Frame(head, style="Card.TFrame")
-        row.pack(fill="x", padx=16, pady=(12, 14))
+        row.pack(fill="x", padx=16, pady=(12, 8))
         self.toggle_btn = ttk.Button(row, text="일시정지", style="Accent.TButton", command=self.toggle)
         self.toggle_btn.pack(side="left", fill="x", expand=True)
         ttk.Button(row, text="지금 번역", command=self.engine.force.set).pack(side="left", padx=(8, 0))
         ttk.Button(row, text="문제 화면 저장", command=self.save_problem).pack(side="left", padx=(8, 0))
+        # 패치노트·공지·새 이벤트 기믹을 따로 뜬 창에서 번역문으로 읽는다 (news.py)
+        ttk.Button(head, text="소식 · 이벤트 번역 보기",
+                   command=self.open_news).pack(anchor="w", padx=16, pady=(0, 14))
         # 알릴 것이 있을 때만 나타난다
         self.msg_var = tk.StringVar()
         self.msg_label = ttk.Label(head, textvariable=self.msg_var, style="Error.TLabel", wraplength=420)

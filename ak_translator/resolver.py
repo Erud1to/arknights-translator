@@ -44,6 +44,13 @@ _SENT_SPLIT = re.compile(r"[^。！？!?]*[。！？!?]+[”’」』）)]*|[^�
 WITHIN_TPL_RATIO = 0.15   # 숫자 틀을 찾을 때는 더 적게 보여도 된다 (보이는 절만 잘라 쓴다. 절이 안 맞으면 WITHIN_RATIO 를 다시 본다)
 WITHIN_CUTS = ((0, 0), (1, 0), (0, 1), (1, 1), (2, 0), (0, 2), (2, 2))   # 잘린 끝에서 헛읽은 글자를 이만큼 떼어 본다
 WITHIN_CACHE = 512
+# 오퍼레이터 카드의 '태그 줄 + 이름' 덩어리 (_card_tags): 한자 수 범위, 태그 하나의 길이 상한('协防干员'), 태그 수 상한
+CARD_MIN, CARD_MAX, CARD_TAG_MAX, CARD_TAGS = 3, 16, 4, 3
+# 이 글자로 시작하는 두 글자 이하 조각은 문장 가운데서 잘린 것이다 ('的庇' = '的庇护' 의 앞)
+_FRAGMENT_HEAD = set("的了着得之")
+_QUOTE_DIGITS = re.compile(r"6{1,2}|9{1,2}")     # OCR 이 따옴표 “ ” · 쉼표 ， 를 읽은 숫자 (_noisy_pack_template)
+FACTION_KIND = "handbook_team_table"    # 소속·진영 이름이 처음 나오는 용어 표 ('炎' 염국, '萨尔贡' 사르곤)
+_ENTRY_PUNCT = re.compile(r"[.。！？!?…~～,，]")     # 항목 이름(태그·버튼)에는 없는 문장 부호 ('我是...' 는 대사)
 
 
 @dataclass
@@ -187,6 +194,7 @@ class Resolver:
             self._index = self._new_index()                                # 켜자마자 뒤에서 묶음 색인을 만든다
         self._sent_cache: dict[str, list[str] | None] = {}                 # 문장 묶음 맞추기 결과 (_by_sentences)
         self._within_cache: dict[str, tuple[str, str, str] | None] = {}    # 잘린 문단 찾기 결과 (_within)
+        self._card_cache: dict[tuple[str, int], Resolved | None] = {}      # 카드 태그 분해 결과 (_card_tags)
 
         self._queue: queue.PriorityQueue = queue.PriorityQueue()
         self._seq = 0
@@ -251,9 +259,9 @@ class Resolver:
         return a or b
 
     # ------------------------------------------------------------------ 결정
-    def resolve(self, text: str, allow_mt: bool = True, masked: str = "", pick=None) -> Resolved:
+    def resolve(self, text: str, allow_mt: bool = True, masked: str = "", pick=None, rows: int = 0) -> Resolved:
         """masked: 반쪽으로 갈라 읽은 글자를 '?' 로 바꾼 글자. pick(후보들, '?' 자리) 는 화면 글자
-        모양으로 후보 하나를 고른다 (engine 이 준다)."""
+        모양으로 후보 하나를 고른다 (engine 이 준다). rows: 화면 블록의 줄 수 (모르면 0 — 카드 태그 분해를 안 한다)."""
         # 시계 아이콘을 '0' 으로 읽은 남은 시간 ('018秒' → '18秒')
         stripped = self._strip_odd(_ICON_ZERO.sub("", _strip_noise_head(text).strip()))
         # 기록 화면의 '您Dr.<플레이어 이름>使用…'. 한글 이름은 OCR 이 못 읽어 엉뚱한 한자('叫导')가 되고 기계 번역이
@@ -269,7 +277,7 @@ class Resolver:
         cjk = {ch for ch in k if "㐀" <= ch <= "鿿"}
         if cjk and cjk <= _STROKES and not re.search(r"[A-Za-z]", k):
             return Resolved(None, "skip")
-        res = self._reconcile_numbers(stripped, self._decide(stripped, k, allow_mt, masked, pick))
+        res = self._reconcile_numbers(stripped, self._decide(stripped, k, allow_mt, masked, pick, rows))
         if res.text and res.trim == (0, 0) and res.missed == (0, 0) and res.zh:
             # 퍼지로 맞춘 글이 화면 글자의 앞뒤를 뺀 것이면 그만큼이 헛것이다 ('凰招募干员次数' → '招募干员次数')
             res = replace(res, trim=_affix_trim(stripped, _clean(res.zh)))
@@ -302,7 +310,7 @@ class Resolver:
                 out = out[:runs[0].start()] + new + out[runs[0].end():]
         return res if out == res.text else replace(res, text=out)
 
-    def _decide(self, text: str, k: str, allow_mt: bool, masked: str, pick) -> Resolved:
+    def _decide(self, text: str, k: str, allow_mt: bool, masked: str, pick, rows: int = 0) -> Resolved:
         own = self.user.get(k)
         if own:
             self.stats["user"] += 1
@@ -343,6 +351,11 @@ class Resolver:
         # 아래 둘은 번역 캐시보다 먼저 본다. 예전에 기계 번역해 둔 헛것('囝较慢 → 아이가 좀 느리네요',
         # '束束刺 → 가시 뭉치')을 이긴다
         if hit is None:
+            # 오퍼레이터 카드의 '태그 + 이름' 덩어리 ('萨尔贡聚合莎草' → 사르곤 / 집합 / 파피루스), 아이콘+한 글자 태그 ('推炎'),
+            # 잘린 두 글자 조각 ('的庇'). 번역 캐시보다 먼저 본다 — 캐시에 '사르곤 집계 세지' 같은 옛 기계 번역이 있다
+            card = self._card_tags(text, rows) or self._icon_word(text)
+            if card is not None:
+                return card
             # 글자 앞뒤의 아이콘을 글자로 읽은 것 ('囝较慢', '一若叶睦', '职业三', '0选择助战')
             trimmed = (self._english_caption(text) or self._latin_noise(text) or self._without_icons(text)
                        or self._by_parts(text))
@@ -435,12 +448,32 @@ class Resolver:
                 return pair
             found = self.pack.similar_template(tk)
             if found is None:
-                return None
+                return self._noisy_pack_template(text, tk)
         filled = tn.fill_template(found[0], found[1], text)
         if filled is None:
             return None
         self.stats["pack"] += 1
         return Resolved(tn.display_ko(filled, self.cfg.get("nickname", "박사")), "pack", found[0])
+
+    def _noisy_pack_template(self, text: str, tk: str) -> Resolved | None:
+        """따옴표·쉼표를 숫자로 읽은 헛숫자가 낀 숫자 틀 글 ('…在附近召唤66个小节”…', '…改为召唤“个乐部”，9在场时…').
+        비교할 때만 그 숫자를 빼고(PackStore.noisy_template) 틀과 맞춘다. 화면 글자는 그대로이고, 빼는 숫자는 6·9·66·99 처럼
+        따옴표 ‘“”’·쉼표 '，' 모양일 때만이다. 나머지 숫자는 틀 자리 순서대로 채운다."""
+        found = self.pack.noisy_template(tk)
+        if found is None:
+            return None
+        zh, ko, order = found
+        values = tn.numbers_of(tn.strip_rich(text))
+        if len(values) != tk.count(tn.SLOT):
+            return None
+        noise = [v for i, v in enumerate(values) if i not in set(order)]
+        if not noise or not all(_QUOTE_DIGITS.fullmatch(v) for v in noise):
+            return None
+        filled = tn.fill_template(zh, ko, " ".join(values[i] for i in order))
+        if filled is None:
+            return None
+        self.stats["pack"] += 1
+        return Resolved(tn.display_ko(filled, self.cfg.get("nickname", "박사")), "pack", zh)
 
     def speaker_ko(self, zh: str) -> str:
         """스토리 화자 이름의 한국어 (내 용어집 → 묶음 이름 → 공식 이름·용어). 없으면 원문 그대로."""
@@ -526,6 +559,129 @@ class Resolver:
             out.append(near.text)
         self.stats["official"] += 1
         return Resolved(" · ".join(out), "official", text)
+
+    def _short_entry(self, seg: str) -> tuple[str, str] | None:
+        """(한국어, 출처) — 대사가 아닌 짧은 항목 이름(태그·소속·버튼)으로 정해진 번역. 카드 분해(_card_tags)가 쓴다."""
+        k = tn.key(seg)
+        if not k:
+            return None
+        own = self.user.get(k)
+        if own:
+            return own[0], "user"
+        hit = self.db.lookup(seg, fuzzy=False)
+        if (hit and hit.ko and hit.file_id < 0 and not _dialogue(hit) and tn.key(hit.zh) == k
+                and not _ENTRY_PUNCT.search(_clean(hit.zh)) and not _ENTRY_PUNCT.search(hit.ko)):
+            return tn.display_ko(hit.ko, self.cfg.get("nickname", "박사")), "official"
+        term = self.glossary.base.get(seg)
+        if term:
+            return term, "pack" if seg in self._pack_terms else "official"
+        found = self.pack.get(k)
+        if found and not _ENTRY_PUNCT.search(found[0]):
+            return tn.display_ko(found[0], self.cfg.get("nickname", "박사")), "pack"
+        return None
+
+    def _card_tags(self, text: str, rows: int) -> Resolved | None:
+        """오퍼레이터 카드 아래의 '태그 1~3줄 + 이름' 덩어리를 태그들과 이름으로 갈라 하나씩 공식 번역으로 옮긴다.
+
+        위수협의(卫戍协议) 카드는 아이콘+태그(萨尔贡·聚合·精准·协防干员) 두세 줄 밑에 이름이 있어 OCR 이 '萨尔贡聚合莎草'
+        한 덩어리로 읽었다. 공식 사전에 없으니 구글이 '사르곤 집계 세지' 로 직역했다. 끝은 반드시 오퍼레이터 이름(이름 사전)이고
+        그 앞은 모두 짧은 항목 이름일 때만 쓴다. 태그 앞 아이콘을 읽은 영문·기호('A', 'I', 'zI')는 버리고, 한자로 읽힌 아이콘
+        ('伊比利亚夕迅捷…' 의 '夕')은 한 글자까지 건너뛴다. 줄마다 하나씩 '사르곤\\n집합\\n파피루스' 로 보여 준다.
+
+        카드는 한 줄에 태그 하나, 마지막 줄이 이름이라 조각 수가 블록 줄 수(rows)와 같아야 한다. 이 조건이 없으면 한 줄짜리
+        '我是阿米娅' 가 '我是'(내 역할) + 이름으로 갈렸다. rows 를 모르면(0) 하지 않는다."""
+        if rows < 2 or _SENTENCE_MARK.search(text) or self.pack.get(tn.key(text)):
+            return None
+        if (text, rows) not in self._card_cache:
+            if len(self._card_cache) > WITHIN_CACHE:
+                self._card_cache.clear()
+            self._card_cache[(text, rows)] = self._card_split(text, rows)
+        got = self._card_cache[(text, rows)]
+        if got is not None:
+            self.stats[got.via] += 1
+        return got
+
+    def _card_split(self, text: str, rows: int) -> Resolved | None:
+        s = "".join(ch for ch in text if "㐀" <= ch <= "鿿")
+        if not CARD_MIN <= len(s) <= CARD_MAX:
+            return None
+        names = self.names
+
+        def name_ko(seg: str) -> str | None:
+            return names.ko(seg) if seg in names.entries else names.single.get(seg)
+
+        # 이름으로 끝나지 않으면 바로 그만둔다 (DB 를 보기 전에)
+        if not any(name_ko(s[i:]) for i in range(max(1, len(s) - 8), len(s))):
+            return None
+        memo: dict[tuple[int, int], list | None] = {}
+
+        def tag_at(i: int, j: int):
+            seg = s[i:j]
+            if len(seg) == 1 and name_ko(seg):     # 한 글자 이름('夕')은 태그가 아니라 아이콘 헛것일 수 있다
+                return None
+            return self._short_entry(seg)
+
+        def best(i: int, noise: int) -> list | None:
+            """s[i:] 를 [태그…, 이름] 으로. 결과는 [(한국어, 출처, 태그인가)] (헛것 글자는 뺀다)."""
+            key = (i, noise)
+            if key in memo:
+                return memo[key]
+            options = []
+            ko = name_ko(s[i:])
+            if ko and i > 0:
+                options.append((0, [(ko, "pack" if s[i:] in self._pack_terms or self.pack.name(s[i:]) else "official", False)]))
+            for j in range(i + 1, min(len(s), i + CARD_TAG_MAX + 1)):
+                tag = tag_at(i, j)
+                if tag is None:
+                    continue
+                rest = best(j, noise)
+                if rest is not None:
+                    options.append((sum(1 for r in rest if r is None), [(tag[0], tag[1], True)] + rest))
+            if noise < 1 and i + 1 < len(s):
+                rest = best(i + 1, noise + 1)
+                if rest is not None and rest[0] is not None and rest[0][2]:    # 건너뛴 글자 뒤에는 태그가 온다
+                    options.append((1 + sum(1 for r in rest if r is None), [None] + rest))
+            # 헛것 글자가 적은 것, 그다음 조각이 적은 것(긴 태그)
+            got = min(options, key=lambda o: (o[0], len(o[1])))[1] if options else None
+            memo[key] = got
+            return got
+
+        parts = best(0, 0)
+        if not parts:
+            return None
+        parts = [p for p in parts if p is not None]
+        tags = sum(1 for p in parts if p[2])
+        if not 1 <= tags <= CARD_TAGS or len(parts) != rows:
+            return None
+        via = "pack" if any(p[1] == "pack" for p in parts) else "official"
+        return Resolved("\n".join(p[0] for p in parts), via, text)
+
+    def _icon_word(self, text: str) -> Resolved | None:
+        """게임 데이터에 그대로는 없는 한두 글자 조각 (공식 글과 정확히 맞는 '回合'·'刷新'·'矩' 는 여기까지 오지 않는다).
+
+        - 한 글자: 게임 데이터에 없는 한 글자는 헛것이나 잘린 글자다. 묶음의 대사 줄('그래.')로 번역하지 않고 버린다.
+          한 글자 오퍼레이터 이름('宴')은 _guess_name 이 맡도록 둔다.
+        - 두 글자 '아이콘을 읽은 한 자 + 한 글자 소속 이름': '推炎' = 태그 아이콘 + '炎'(염국). 이름만 옮기고 상자를 줄인다.
+          소속·진영 이름(용어 표 handbook_team_table)만 본다 — 보통 한 글자 항목('月' 월)까지 보면 '本月'(이번 달)이 '월' 이 됐다.
+        - 문장 가운데서 잘린 두 글자 조각('的庇' — '的庇护' 의 앞)은 버린다.
+        그 밖의 두 글자('讣告' 같은 그림 속 제목)는 예전처럼 기계 번역에 맡긴다."""
+        s = "".join(ch for ch in text if "㐀" <= ch <= "鿿")
+        if len(s) != len(tn.key(text)) or not 1 <= len(s) <= 2 or _SENTENCE_MARK.search(text):
+            return None
+        found = self.pack.get(s)
+        if (found and not (len(s) == 1 and _ENTRY_PUNCT.search(found[0]))) or self.glossary.base.get(s) or self.pack.name(s):
+            return None
+        if len(s) == 1:
+            return None if self.names.single.get(s) else Resolved(None, "skip")
+        if len(s) == 2 and not self.names.single.get(s[1]) and self.db.term_kind(s[1]) == FACTION_KIND:
+            word = self._short_entry(s[1])
+            if word is not None and word[1] == "official":
+                at = text.find(s[1])
+                self.stats["official"] += 1
+                return Resolved(word[0], "official", s[1], trim=(at, len(text) - at - 1))
+        if s[0] in _FRAGMENT_HEAD:
+            return Resolved(None, "skip")
+        return None
 
     def _strip_odd(self, text: str) -> str:
         """게임 글에 한 번도 안 나오는 한자(氵·冫·艹 같은 부수)가 섞인 기호 앞머리와, 뒤에 붙은 헛 기호를 뗀다.
@@ -1197,8 +1353,15 @@ def with_icon(src: str, ko: str) -> str:
     return ko.replace("△", ICON)
 
 
+def _dialogue(hit) -> bool:
+    """대사·음성 줄인가 (스토리, 오퍼레이터 음성 charword_table)."""
+    return hit.file_id >= 0 or hit.src in ("story", "speaker") or "charword" in (hit.src or "")
+
+
 def _usable(hit, k: str):
-    """한 글자는 대사와 맞추지 않는다 ('收藏品' 을 '收。' 로 반만 읽었더니 대사 '收……' 의 '수……' 가 떴다)."""
+    """한 글자는 대사와 맞추지 않는다 ('收藏品' 을 '收。' 로 반만 읽었더니 대사 '收……' 의 '수……' 가 떴다).
+    오퍼레이터 음성(charword_table) '快。' 은 막지 않는다 — 능력치 칸 '快'(공격 속도 빠름)가 그 번역으로 맞게 뜬다.
+    칸 끝에 잘린 반쪽 글자('独行' 의 '行' → 음성 '行。' 좋아)는 글자 폭으로 거른다 (engine.cut_glyph)."""
     if hit is not None and len(k) == 1 and (hit.file_id >= 0 or hit.src == "story"):
         return None
     return hit

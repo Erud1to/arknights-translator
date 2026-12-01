@@ -13,6 +13,8 @@ UPDATER_EXE = "UpdateData.exe"     # exe 판의 공식 데이터 갱신 프로�
 FONT_DIR = os.path.join(getattr(sys, "_MEIPASS", ROOT), "fonts")
 # PaddleOCR 모델 (ppocr.py). 배포판은 _internal/models
 MODEL_DIR = os.path.join(getattr(sys, "_MEIPASS", ROOT), "models")
+# 앱 아이콘 (창 제목줄·작업 표시줄). exe 의 아이콘은 ArknightsTranslator.spec 이 같은 파일로 넣는다
+ICON_PATH = os.path.join(getattr(sys, "_MEIPASS", ROOT), "assets", "icon.ico")
 FONT_FAMILY = "Pretendard"
 DATA_DIR = os.path.join(ROOT, "data")
 CONFIG_PATH = os.path.join(ROOT, "config.json")

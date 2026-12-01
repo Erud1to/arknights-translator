@@ -206,9 +206,13 @@ def apply(root: tk.Misc) -> ttk.Style:
     _install_tab_element(root, style, max(2, int(round(3 * scaling))))
 
     style.configure("TSeparator", background=BORDER)
-    style.configure("Vertical.TScrollbar", background=FIELD, troughcolor=CARD, bordercolor=CARD,
-                    arrowcolor=MUTED, lightcolor=FIELD, darkcolor=FIELD, borderwidth=0)
-    style.map("Vertical.TScrollbar", background=[("active", HOVER)])
+    # 손잡이가 바탕(CARD)·목록(FIELD)과 비슷한 색이라 안 보였다 → 눈에 띄게 밝힌다
+    thumb, thumb_hot = "#565A62", "#7A7F88"
+    style.configure("Vertical.TScrollbar", background=thumb, troughcolor=CARD, bordercolor=CARD,
+                    arrowcolor=MUTED, lightcolor=thumb, darkcolor=thumb, borderwidth=0)
+    style.map("Vertical.TScrollbar", background=[("pressed", thumb_hot), ("active", thumb_hot)],
+              lightcolor=[("pressed", thumb_hot), ("active", thumb_hot)],
+              darkcolor=[("pressed", thumb_hot), ("active", thumb_hot)])
     style.configure("Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT,
                     borderwidth=0, rowheight=30, font=base)
     style.configure("Treeview.Heading", background=CARD, foreground=CAPTION, font=caption,

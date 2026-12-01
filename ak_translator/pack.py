@@ -5,6 +5,10 @@
 
   pack/manifest.json   버전, 만든 게임 데이터 커밋, 파일마다 줄 수와 sha256
   pack/<분류>.tsv      한 줄에 '원문<TAB>번역문'. '#' 로 시작하는 줄은 설명
+  pack/notices.json    게임 공지·패치노트를 배포자가 번역해 둔 것 (tools/notice_pack.py, 소식 창이 쓴다).
+                       manifest 의 'files' 가 아니라 최상위 'notices' 항목에 적는다. v0.9.4 까지의 프로그램과 번역
+                       저장소의 refresh_manifest.py(GitHub Action)는 'files' 의 이름을 모두 TSV 로 보므로, 거기에 넣으면
+                       Action 이 형식 오류로 실패한다. 최상위 새 키는 예전 프로그램이 읽지 않고 그대로 둔다.
 
 TSV 는 사람이 읽고 고쳐 보낼(Pull Request) 수 있게 원문 순서로 정렬해 둔다. 탭·줄바꿈·역슬래시는 \\t \\n \\r \\\\ 로,
 원문이 '#' 로 시작하면 \\# 으로 적는다.
@@ -27,12 +31,16 @@ from . import textnorm as tn
 FORMAT = 1
 MANIFEST = "manifest.json"
 NAMES = "names"         # 오퍼레이터 이름 분류 (names.tsv)
+NOTICES = "notices"     # manifest 최상위 키: {"file": NOTICES_FILE, "sha256", "count", "updated"}
+NOTICES_FILE = "notices.json"
+NOTICES_FORMAT = 1
 USER_AGENT = "ArknightsTranslatorOverlay/1.0 (translation pack)"
 ISSUE_TEMPLATE = "mistranslation.yml"   # 번역 저장소의 오역 제보 양식
 REPORT_MAX = 1500                        # 칸마다 넣을 글자 수 상한 (주소가 너무 길면 브라우저가 못 연다)
 FUZZY_MIN = 20          # 이보다 짧은 숫자 틀은 비슷한 것으로 고르지 않는다 (글자 하나 차이로 뜻이 바뀐다)
 FUZZY_RATIO = 0.9       # 화면 글자와 틀 원문이 이만큼 같아야 한다 (75자 설명에서 몇 자 놓친 정도)
 FUZZY_MARGIN = 0.01     # 둘째로 비슷한 틀과 이만큼은 차이 나야 한다
+NOISE_SLOTS = 2         # noisy_template: 틀에 없는 화면 숫자(따옴표·쉼표를 숫자로 읽은 것)를 이만큼까지 건너뛴다
 WITHIN_MIN = 12         # 잘린 문단 찾기: 이 길이 이상인 줄만 (resolver.WITHIN_MIN 과 같게)
 
 
@@ -134,7 +142,7 @@ class PackStore:
             pass
         for name in (manifest.get("files") or {}):
             file_path = os.path.join(self.folder, name)
-            if not os.path.exists(file_path):
+            if not name.endswith(".tsv") or not os.path.exists(file_path):
                 continue
             category = os.path.splitext(name)[0]
             for zh, ko in read_tsv(file_path):
@@ -208,6 +216,54 @@ class PackStore:
             return None
         return self._templates.get(best)
 
+    def noisy_template(self, tk: str, max_noise: int = NOISE_SLOTS) -> tuple[str, str, list[int]] | None:
+        """(원문 틀, 번역 틀, 틀의 숫자 자리마다 맞서는 화면 숫자 번호). 화면에 틀에 없는 숫자가 끼어 있는 긴 숫자 틀용.
+
+        위수협의 라이타니엔 설명: OCR 이 줄 끝 '召唤“一' 를 '召唤66', '”，在场时' 를 '”，9在场时' 로 읽고 다음 줄의 '“一' 를
+        놓쳐, 숫자 자리 수가 틀과 달라 similar_template 이 고르지 못했다. 틀 키와 화면 키를 글자 단위로 맞대어
+          - 틀의 고정 글자(숫자 자리 밖)가 양쪽 모두 FUZZY_RATIO 이상 맞고,
+          - 틀의 숫자 자리가 하나도 빠짐없이 화면 숫자 자리와 같은 자리에서 맞서고,
+          - 틀과 맞서지 않는 화면 숫자가 max_noise 개 이하이며,
+          - 둘째로 비슷한 틀과 FUZZY_MARGIN 이상 차이 날 때만 준다.
+        어떤 화면 숫자를 헛것으로 볼지는 부르는 쪽이 정한다 (resolver 는 따옴표·쉼표를 읽은 6·9·66·99 만 받는다)."""
+        if len(tk) < FUZZY_MIN or tn.SLOT not in tk:
+            return None
+        grams = {tk[i:i + 3] for i in range(len(tk) - 2)}
+        votes = collections.Counter()
+        for g in grams:
+            votes.update(self._grams.get(g, ()))
+        slots = tk.count(tn.SLOT)
+        fixed_s = len(tk) - slots
+        scored = []
+        for cand, n in votes.most_common(8):
+            if n < len(grams) * 0.5:
+                break
+            if not 0 < slots - cand.count(tn.SLOT) <= max_noise or not 0.8 <= len(cand) / len(tk) <= 1.25:
+                continue
+            sm = difflib.SequenceMatcher(None, tk, cand, autojunk=False)
+            blocks = sm.get_matching_blocks()
+            fixed_hit = sum(size - tk[i:i + size].count(tn.SLOT) for i, _j, size in blocks)
+            fixed_c = len(cand) - cand.count(tn.SLOT)
+            score = min(fixed_hit / max(1, fixed_s), fixed_hit / max(1, fixed_c))
+            pick = {}      # 틀 키 안 숫자 자리 위치 → 화면 숫자 번호
+            for i, j, size in blocks:
+                for d in range(size):
+                    if tk[i + d] == tn.SLOT:
+                        pick[j + d] = tk[:i + d].count(tn.SLOT)
+            order = [pick.get(p) for p, ch in enumerate(cand) if ch == tn.SLOT]
+            if None in order:
+                continue        # 틀의 숫자 자리 하나가 화면 숫자와 맞서지 않는다 → 숫자를 어디에 넣을지 모른다
+            scored.append((score, cand, order))
+        if not scored:
+            return None
+        scored.sort(key=lambda s: -s[0])
+        best_score, best, order = scored[0]
+        second = scored[1][0] if len(scored) > 1 else 0.0
+        if best_score < FUZZY_RATIO or best_score - second < FUZZY_MARGIN:
+            return None
+        zh, ko = self._templates[best]
+        return zh, ko, order
+
     def __len__(self) -> int:
         return len(self._table)
 
@@ -270,10 +326,68 @@ def fetch(base_url: str, folder: str, timeout: float = 30.0) -> tuple[str, list[
             f.write(data)
     for target, _data in staged:
         os.replace(target + ".tmp", target)
+    try:    # 공지 번역은 덤이다. 못 받아도 번역 묶음 받기는 그대로 끝낸다 (소식 창이 열 때 다시 받아 본다)
+        _update_notices(base, folder, remote, timeout)
+    except Exception:
+        pass
     with open(os.path.join(folder, MANIFEST + ".tmp"), "w", encoding="utf-8") as f:
         json.dump(remote, f, ensure_ascii=False, indent=2)
     os.replace(os.path.join(folder, MANIFEST + ".tmp"), os.path.join(folder, MANIFEST))
     return str(remote.get("version") or ""), [os.path.basename(t) for t, _ in staged]
+
+
+def notices_entry(manifest: dict) -> dict | None:
+    """manifest 의 공지 번역 항목. 없거나 모양이 다르면 None."""
+    entry = manifest.get(NOTICES) if isinstance(manifest, dict) else None
+    if isinstance(entry, dict) and entry.get("file") == NOTICES_FILE and entry.get("sha256"):
+        return entry
+    return None
+
+
+def _update_notices(base: str, folder: str, remote: dict, timeout: float) -> bool:
+    """remote manifest 의 공지 번역이 내 파일과 다르면 받아 바꿔 끼운다. 바꿨으면 True. sha256 이 어긋나면 ValueError."""
+    entry = notices_entry(remote)
+    if entry is None:
+        return False
+    target = os.path.join(folder, NOTICES_FILE)
+    if os.path.exists(target) and sha256(target) == entry["sha256"]:
+        return False
+    data = _get(base + NOTICES_FILE, timeout)
+    if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+        raise ValueError(f"{NOTICES_FILE} 의 내용이 목록과 다릅니다.")
+    with open(target + ".tmp", "wb") as f:
+        f.write(data)
+    os.replace(target + ".tmp", target)
+    return True
+
+
+def fetch_notices(base_url: str, folder: str, timeout: float = 15.0) -> bool:
+    """공지 번역만 새로 받는다 (소식 창이 공지 탭을 열 때). 새로 받았으면 True. 판 번호와 TSV 는 건드리지 않는다:
+    공지만 바뀐 때는 번역 묶음 판을 올리지 않으므로 '새 번역 묶음' 알림·재시작 없이 여기서 받는다."""
+    base = base_url.rstrip("/") + "/"
+    remote = json.loads(_get(base + MANIFEST, timeout).decode("utf-8"))
+    os.makedirs(folder, exist_ok=True)
+    return _update_notices(base, folder, remote, timeout)
+
+
+def load_notices(folder: str) -> dict[str, dict]:
+    """{cid: 공지 번역}. 파일이 없거나 깨졌거나 이 프로그램보다 새 형식이면 빈 dict.
+
+    공지 하나는 {"cid", "updatedAt", "category", "displayTime", "title": [원문, 번역], "header": [원문, 번역],
+    "paragraphs": [[원문, 번역 또는 null], …], "links": [그림 주소…, jumpLink, bannerImageUrl]}. 문단은 소식 창의
+    news.html_paragraphs 가 나눈 그대로이고 '[그림 n]' 은 links 의 n 번째를 가리킨다."""
+    try:
+        with open(os.path.join(folder, NOTICES_FILE), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get("format", 0), int) or data.get("format", 0) > NOTICES_FORMAT:
+        return {}
+    out = {}
+    for item in data.get("notices") or []:
+        if isinstance(item, dict) and item.get("cid") is not None:
+            out[str(item["cid"])] = item
+    return out
 
 
 def _get(url: str, timeout: float) -> bytes:

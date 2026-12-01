@@ -132,6 +132,11 @@ class OfficialDB:
         row = self._db().execute("SELECT ko FROM terms WHERE zh=?", (zh,)).fetchone()
         return row[0] if row else None
 
+    def term_kind(self, zh: str) -> str | None:
+        """용어가 처음 나온 표 ('炎' → handbook_team_table = 소속·진영 이름). 없으면 None."""
+        row = self._db().execute("SELECT kind FROM terms WHERE zh=?", (zh,)).fetchone()
+        return row[0] if row else None
+
     def _exact(self, k: str) -> Hit | None:
         row = self._db().execute("SELECT zh, ko, src FROM texts WHERE k=?", (k,)).fetchone()
         if not row:

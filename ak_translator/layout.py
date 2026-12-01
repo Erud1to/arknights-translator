@@ -23,6 +23,9 @@ DIGIT_MARKS = set(" +-.%/:×xX")
 WRAP_MIN_CHARS = 10  # 글자색이 달라도 접힌 문장으로 이을 앞 줄의 최소 글자 수 (group_lines)
 ICON_GAP = 2.6      # 한자로 끝난 조각과 숫자로 시작하는 조각 사이에 아이콘 하나가 낀 간격 (글자 높이 배수)
 TOUCH_GAP = 0.5   # 같은 줄 조각 사이가 글자 높이의 이만큼 이하면 붙어 있는 것이다 (색이 달라도 잇는다)
+BRACKET_PAD = 0.5  # 전각 괄호 글자 칸 안의 빈 폭 (글자 높이 배수, 반 칸). 괄호 쪽 틈은 이만큼 빼고 TOUCH_GAP 과 견준다
+_OPEN_BRACKETS = set("（(【「『《〈<“")
+_CLOSE_BRACKETS = set("）)】」』》〉>”")
 CHIP_COLOR = 45   # 이웃한 글자 둘레 바탕색이 이만큼 넘게 다르면 다른 꼬리표·칸이다 (꼬리표끼리 52~119)
 CHIP_FLAT = 20    # 글자 위아래 띠의 색 표준편차가 이보다 작아야 꼬리표처럼 고른 바탕이다
 FAR_GAP = 2.5     # 한 줄 안 글자 사이가 글자 높이의 이만큼 넘게 벌어지면 따로 떨어진 글이다
@@ -327,18 +330,25 @@ def merge_fragments(
             if (_has_ideograph(lines[first].text) and _has_ideograph(line.text)
                     and max(ha, hb) >= min(ha, hb) * TITLE_RATIO):
                 continue
+            # 전각 괄호 '（' 는 글자 칸 왼쪽, '）' 는 오른쪽이 비어 있어 그만큼 틈이 넓어 보인다. 위수협의 설명
+            # '…攻击力16.0%' · 회색 '（受层数影响）' · '的生命值…' 사이가 0.74h 로 TOUCH_GAP 을 넘어 세 조각으로 갈렸고,
+            # 줄 첫머리 파란 '8.0%' 는 한자가 없는 블록이라 버려져 틀 자리 {1} 이 '…' 로 떴다
+            bracket = right_text.lstrip()[:1] in _OPEN_BRACKETS or left_text.rstrip()[-1:] in _CLOSE_BRACKETS
+            touch = gap - (ref_h * BRACKET_PAD if bracket else 0)
             # 숫자만 있는 조각은 납작하지 않으니 크기가 다르면 옆 아이콘의 숫자다. PaddleOCR 은 스킬 아이콘의
             # 코스트 '38'·'45' 를 읽어, 바로 옆 설명 줄 '过载：…' 에 '38445过载：…' 로 붙었다.
-            # 같은 크기의 강조 숫자('攻击力+135%')는 그대로 잇는다
+            # 같은 크기의 강조 숫자('攻击力+135%')는 그대로 잇는다. 괄호에 바로 붙은 숫자('8.0%（受层数影响）', 획 25 대 29)도
+            # 문장 안의 수치다
             if (_digits_only(lines[first].text) != _digits_only(line.text)
-                    and max(ha, hb) >= min(ha, hb) * DIGIT_RATIO):
+                    and max(ha, hb) >= min(ha, hb) * DIGIT_RATIO
+                    and not (bracket and touch <= ref_h * TOUCH_GAP)):
                 continue
             # 색이 다르면 다른 글자로 본다. 다만 거의 붙어 있으면 한 문장 안의 강조색이다
             # (스킬 설명 '攻击力+135%，攻击变为法术伤' 의 파란 '+135%' 때문에 한 줄이 둘로 갈려 번역문이 겹쳤다)
             if styles is not None:
                 sa, sb = styles[row["idx"][-1]], styles[idx]
                 if sa is not None and sb is not None:
-                    if gap > ref_h * TOUCH_GAP and _color_distance(sa.fg, sb.fg) > color_tol:
+                    if touch > ref_h * TOUCH_GAP and _color_distance(sa.fg, sb.fg) > color_tol:
                         continue
                     # 바탕이 다르면 붙어 있어도 다른 칸이다 (초록 '自动回复' · 회색 '手动触发' 꼬리표)
                     if _color_distance(sa.bg, sb.bg) > CHIP_COLOR:
@@ -457,7 +467,9 @@ def group_lines(
         # 접힌 문장이고 왼쪽 끝이 맞으면 글자색이 달라 보여도 잇는다. 그림 위의 회색 글자는 글자색을 잘못 재기 쉽다
         # (통합전략 선택지 설명 '干员降落时，…相当' / '于自身攻击力200%…' 이 따로 번역됐다)
         # 앞 줄이 짧으면 접힌 문장이 아니라 꼬리표다 ('获得1件收藏品' 아래 붉은 유물 이름 '·贴地炸' 이 묶였다)
-        same_column = (wrapped and abs(prev.x - line.x) <= ref_h * 0.3
+        # 줄 첫 글자가 전각 괄호면('【聚合】…') 글자 칸 왼쪽 빈 폭만큼 오른쪽에서 읽힌다
+        indent = ref_h * BRACKET_PAD if (prev.text.lstrip()[:1] in _OPEN_BRACKETS) != (line.text.lstrip()[:1] in _OPEN_BRACKETS) else 0
+        same_column = (wrapped and abs(prev.x - line.x) <= ref_h * 0.3 + indent
                        and len(prev.text.strip()) >= WRAP_MIN_CHARS)
 
         near = -ref_h * 0.6 <= vgap <= limit

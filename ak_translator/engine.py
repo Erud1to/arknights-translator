@@ -652,8 +652,10 @@ class Engine(threading.Thread):
             # 움직이는 배경 위에서는 같은 글자도 '行动力一', '了动力' 처럼 매번 다르게 읽힌다.
             # DB 에 없는 글자는 두 번 연속 같게 읽혔을 때만 번역기로 보낸다
             allow_mt = (confirmed or k in self._seen) and not small_text
+            if cut_glyph(block):
+                continue
             res = self.resolver.resolve(block.text, allow_mt=allow_mt, masked=block.masked,
-                                        pick=_picker(frame, block))
+                                        pick=_picker(frame, block), rows=block.rows)
             # 작은 헛것은 예전에 번역해 둔 것(번역캐시)이 있어도 쓰지 않는다
             # 작은 한 글자는 게임 데이터에 있어도 아이콘을 읽은 것이다 (PaddleOCR 이 사람 아이콘을 15px '人' 으로 읽었다)
             if res.via == "skip" or (small_text and (res.via not in ("official", "pack", "user")
@@ -963,6 +965,23 @@ def frame_blocks(ocr, frame, resolver, recruiter) -> list:
     blocks = recruiter.fix_blocks(frame, blocks)
     blocks = skillchip.fix_blocks(frame, blocks)
     return join_split_texts(blocks, resolver.known_text)
+
+
+CUT_GLYPH = 0.88    # 한 글자 블록의 폭이 높이의 이만큼도 안 되면 칸 끝에 잘린 반쪽 글자다
+
+
+def cut_glyph(block) -> bool:
+    """한 글자뿐인 블록이 글자 하나 폭도 안 되는가 (스크롤 칸 끝에 잘려 반만 보인 글자).
+
+    위수협의 태그 줄 왼쪽 끝에 '独行' 이 잘려 '行' (19x22) 만 읽혔고, 오퍼레이터 음성 '行。' 과 맞아 '좋아' 가 떴다.
+    저장 화면 한 글자 블록 60여 개 중 폭/높이 0.88 아래는 '行'(0.86)·'小'(0.69, 그림 조각인데 '작게')·'钋'(0.72) 셋뿐이고
+    모두 헛것이었다 (다시 읽기에서는 화면 왼쪽 끝 x=0 에 잘린 '日' 0.81 도). 제대로 읽힌 한 글자('采' 0.90, '陈' 0.94,
+    '矩' 0.96, '炎' 0.96)는 그 위다."""
+    k = tn.key(block.text)
+    if len(k) != 1 or not tn.has_cjk(k):
+        return False
+    w, h = block.box[2], block.box[3]
+    return w < h * CUT_GLYPH
 
 
 JOIN_GAP = 1.6      # 이을 두 블록의 세로 틈 상한 (글자 높이 배수)
