@@ -55,8 +55,10 @@ def main() -> int:
     run("git", "-c", "core.longpaths=true", "clone", "--depth", "1", "--filter=blob:none",
         "--sparse", "--no-tags", "--branch", "master", REPO, repo)
     run("git", "-C", repo, "config", "core.longpaths", "true")
+    # levels/activities: 이벤트 작전에 나오는 적(enemyDbRefs)을 소식 창 이벤트에 붙이려고 (중국 서버만, 1,700개쯤 110MB)
     run("git", "-C", repo, "sparse-checkout", "set", "--no-cone",
-        "cn/gamedata/story/", "kr/gamedata/story/", "cn/gamedata/excel/", "kr/gamedata/excel/")
+        "cn/gamedata/story/", "kr/gamedata/story/", "cn/gamedata/excel/", "kr/gamedata/excel/",
+        "cn/gamedata/levels/activities/")
     for lang in ("cn", "kr"):
         urllib.request.urlretrieve(
             f"{RAW_URL}{lang}/i18n/string_map.txt", os.path.join(i18n, f"string_map_{lang}.txt")

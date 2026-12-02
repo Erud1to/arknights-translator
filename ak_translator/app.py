@@ -92,6 +92,7 @@ class App:
         self.engine = Engine(self.cfg, self.resolver, self.updates.put, self._own_windows)
         self._scale_job = None
         self._last_recent = 0
+        self._grabbing = False      # 문제 화면 저장·번역 캡처가 오버레이를 풀어 찍는 중
 
         self._build_ui()
         self.hotkeys = hotkeys.HotkeyManager()
@@ -99,6 +100,7 @@ class App:
         self.hotkeys.register("translate", keys["translate"], self.engine.force.set)
         self.hotkeys.register("toggle", keys["toggle"], lambda: self.root.after(0, self.toggle))
         self.hotkeys.register("capture", keys["capture"], lambda: self.root.after(0, self.save_problem))
+        self.hotkeys.register("shot", keys["shot"], lambda: self.root.after(0, self.save_shot))
         self.hotkeys.register("quit", keys["quit"], lambda: self.root.after(0, self.quit))
         self._peek_vk = 0           # 원문 보기 단축키를 누르고 있는 동안 그 키 (0 이면 안 누름)
         self._peek_since = 0.0      # 이번에 처음 눌린 때 (time.monotonic)
@@ -186,9 +188,13 @@ class App:
         self.toggle_btn.pack(side="left", fill="x", expand=True)
         ttk.Button(row, text="지금 번역", command=self.engine.force.set).pack(side="left", padx=(8, 0))
         ttk.Button(row, text="문제 화면 저장", command=self.save_problem).pack(side="left", padx=(8, 0))
+        row2 = ttk.Frame(head, style="Card.TFrame")
+        row2.pack(fill="x", padx=16, pady=(0, 14))
         # 패치노트·공지·새 이벤트 기믹을 따로 뜬 창에서 번역문으로 읽는다 (news.py)
-        ttk.Button(head, text="소식 · 이벤트 번역 보기",
-                   command=self.open_news).pack(anchor="w", padx=16, pady=(0, 14))
+        ttk.Button(row2, text="소식 · 이벤트 번역 보기", command=self.open_news).pack(side="left")
+        # 오버레이는 캡처에서 빠져 있어 보통 스크린샷에는 번역이 안 찍힌다. 번역이 얹힌 화면을 한 장 찍는다.
+        # 윗줄은 기본 폭(480)에서 이미 꽉 차 있어 이 줄 오른쪽 끝, '문제 화면 저장' 바로 아래에 둔다
+        ttk.Button(row2, text="번역 화면 캡처", command=self.save_shot).pack(side="right")
         # 알릴 것이 있을 때만 나타난다
         self.msg_var = tk.StringVar()
         self.msg_label = ttk.Label(head, textvariable=self.msg_var, style="Error.TLabel", wraplength=420)
@@ -213,8 +219,9 @@ class App:
         self._build_data(data)
 
         keys = self.cfg["hotkeys"]
+        # 줄 바꿈 폭은 가장 좁은 패널(minsize 440 → 안쪽 416px)에 맞춘다. 단축키가 여섯 개라 한 줄에 안 들어간다
         ttk.Label(outer, text=_hotkey_hint(keys), style="MutedBg.TLabel",
-                  wraplength=450).pack(anchor="w", pady=(8, 0))
+                  wraplength=410).pack(anchor="w", pady=(8, 0))
 
     def _show_msg(self) -> None:
         if self.msg_var.get():
@@ -1048,37 +1055,81 @@ class App:
     # ------------------------------------------------------------- 문제 화면
     def save_problem(self) -> None:
         """지금 화면과 인식·번역 내역을 debug 폴더에 남긴다. 번역이 이상할 때 원인을 짚는 용도."""
+        if self._grabbing:
+            return      # 아래 root.update() 가 그 사이 눌린 단축키·버튼을 처리해 다시 들어올 수 있다
         region = self.engine.current_region()
         if not region:
             self.msg_var.set("게임 화면을 찾지 못해 저장하지 않았습니다.")
             return
         was_paused = self.engine.paused.is_set()
+        self._grabbing = True
         self.engine.paused.set()
         self.engine.idle.wait(2.0)    # 읽는 도중이면 끝날 때까지 기다린다
         try:
-            hwnd = engine_mod.find_game(self._own_windows(), [self.cfg.get("game_title", "")])
             # 다른 창이 덮고 있으면 그 창이 찍힌다. 그런 화면은 남기지 않는다
-            if not hwnd or not engine_mod.game_visible(hwnd, region, self._own_windows()):
+            if not self._game_uncovered(region):
                 self.msg_var.set("게임이 다른 창에 가려져 있어 저장하지 않았습니다.")
                 return
             snap = self.engine.snapshot()
             original = capture.grab(region)
-            translated = None
-            if self.overlay.win.winfo_ismapped():
-                # 오버레이는 캡처에서 빠져 있다. 이 순간만 풀어 번역이 얹힌 화면을 찍는다
-                winutil.exclude_from_capture(self.overlay.hwnd, False)
-                try:
-                    self.root.update()
-                    time.sleep(0.15)
-                    translated = capture.grab(region)
-                finally:
-                    winutil.exclude_from_capture(self.overlay.hwnd, True)
+            translated = self._grab_with_overlay(region) if self.overlay.win.winfo_ismapped() else None
             folder = debug_report.write(config.ROOT, snap, original, translated,
                                         self.resolver, self.cfg, self.engine.status.recent)
             self.msg_var.set(f"문제 화면을 저장했습니다: {os.path.relpath(folder, config.ROOT)}")
         finally:
+            self._grabbing = False
             if not was_paused:
                 self.engine.paused.clear()
+
+    def save_shot(self) -> None:
+        """번역이 얹힌 게임 화면을 한 장 찍어 클립보드에 넣고 캡처 폴더에도 저장한다. 오버레이는 늘 캡처에서
+        빠져 있어(번역기가 자기 번역을 다시 읽지 않게) 보통 스크린샷에는 번역이 안 찍힌다."""
+        if self._grabbing:
+            return
+        region = self.engine.current_region()
+        if not region:
+            self.msg_var.set("게임 화면을 찾지 못해 캡처하지 않았습니다.")
+            return
+        was_paused = self.engine.paused.is_set()
+        self._grabbing = True
+        self.engine.paused.set()
+        self.engine.idle.wait(2.0)    # 읽는 도중이면 끝날 때까지 기다린다 (그 사이 번역문이 바뀌지 않게)
+        try:
+            if not self._game_uncovered(region):
+                self.msg_var.set("게임이 다른 창에 가려져 있어 캡처하지 않았습니다.")
+                return
+            # 일시정지·원문 보기·아직 번역이 없을 때는 오버레이가 안 떠 있다. 그때는 원본 화면을 찍고 알린다
+            shown = bool(self.overlay.win.winfo_ismapped())
+            try:
+                img = self._grab_with_overlay(region) if shown else capture.grab(region)
+            except Exception as exc:
+                self.msg_var.set(f"화면을 찍지 못했습니다: {exc}")
+                return
+        finally:
+            self._grabbing = False
+            if not was_paused:
+                self.engine.paused.clear()
+        # 클립보드에만 복사한다 (파일은 남기지 않는다)
+        text = ("번역 화면을 클립보드에 복사했습니다." if capture.copy_to_clipboard(img) else
+                "클립보드에 복사하지 못했습니다 (다른 프로그램이 클립보드를 쓰는 중일 수 있습니다).")
+        if not shown:
+            text = "번역이 화면에 떠 있지 않아(일시정지·원문 보기 중이거나 번역 전) 원본 화면만 찍었습니다. " + text
+        self.msg_var.set(text)
+
+    def _game_uncovered(self, region) -> bool:
+        """게임 창을 찾았고 다른 창이 region 을 덮고 있지 않은가. 덮였으면 그 창이 찍힌다."""
+        hwnd = engine_mod.find_game(self._own_windows(), [self.cfg.get("game_title", "")])
+        return bool(hwnd) and engine_mod.game_visible(hwnd, region, self._own_windows())
+
+    def _grab_with_overlay(self, region):
+        """오버레이는 캡처에서 빠져 있다. 이 순간만 풀어 번역이 얹힌 화면을 찍는다. 예외가 나도 다시 뺀다."""
+        winutil.exclude_from_capture(self.overlay.hwnd, False)
+        try:
+            self.root.update()
+            time.sleep(0.15)
+            return capture.grab(region)
+        finally:
+            winutil.exclude_from_capture(self.overlay.hwnd, True)
 
     def toggle(self) -> None:
         if self.engine.paused.is_set():
@@ -1263,7 +1314,7 @@ def _combo_label(combo: str) -> str:
 def _hotkey_hint(keys: dict) -> str:
     """맨 아래 단축키 안내. 앞부분이 모두 같으면(Ctrl+Alt) 한 번만 적어 짧게 한다."""
     items = (("toggle", "켜기/끄기"), ("translate", "지금 번역"), ("peek", "원문(누르는 동안)"),
-             ("capture", "문제 저장"), ("quit", "종료"))
+             ("capture", "문제 저장"), ("shot", "번역 캡처"), ("quit", "종료"))
     items = tuple(item for item in items if keys.get(item[0]))
     labels = [_combo_label(keys[k]) for k, _ in items]
     heads = {label.rsplit("+", 1)[0] for label in labels if "+" in label}

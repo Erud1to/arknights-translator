@@ -1,8 +1,15 @@
 """소식·이벤트 창. 오버레이가 아니라 따로 뜬 창에서 긴 글을 번역문으로 읽는다.
 
-  이벤트   공식 DB 의 이벤트 묶음(groups 'act:<ID>', 시작 시각·신규 표시)에 든 글 — 작전 기믹(<@lv.*> 줄),
-           작전 설명, 이벤트 화면 글. 번역은 내 용어집 → 공식 → 번역 묶음 → 번역캐시 순서로 찾고, 없는 줄은
-           사용자가 누를 때만 기계 번역해 번역캐시에 적는다 (오버레이와 같은 캐시라 게임 화면에도 바로 쓰인다).
+  이벤트   공식 DB 의 이벤트 묶음(groups 'act:<ID>', 시작 시각·신규 표시)에 든 글 가운데 번역 묶음과 같은 범위만 보인다
+           (official.event_kinds·enemy_line_wanted): 작전 기믹·규칙, 적 이름·능력. 이벤트 화면 글(임무·상점·
+           미니게임)·작전 분위기 글·작전 이름·아이템·구역·적 배경 이야기는 공식 번역이 있어도 숨긴다 (사용자 요청 2026-12-02).
+           맵 표가 있는 새 DB(meta 'stage_links', build_db.STAGE_SCHEMA)면 기믹 줄 앞에 어느 맵의 것인지 적고
+           ('[OS-EX-1 맑은 물을 마셔라 · 하드] 제한 조건: …'), 적은 그 이벤트 작전에 나오는 적을 이름·능력 순으로 보인다.
+           옛 DB 면 글 모양으로만 나누고, 적은 목록 맨 위 '적 도감' 한 항목(묶음 'enemy' = 한국 서버에 없는 적)에 보인다.
+           번역은 내 용어집 → 공식 → 번역 묶음 → 번역캐시 순서로 찾고, 없는 줄은 사용자가 누를 때만 기계 번역해
+           번역캐시에 적는다 (오버레이와 같은 캐시라 게임 화면에도 바로 쓰인다).
+           복각('act46sre')은 원본 이벤트('act46side')의 글을 합쳐 보인다 (rerun_origins). 공식 번역이 있는 글은
+           meta 'tags_translated' 가 있는 DB 부터 tags 에 들어 있다 — 옛 DB 면 번역 없는 글만 보인다.
   공지     게임 클라이언트가 공지 창에 띄우는 공개 공지 목록(ak-webview.hypergryph.com, 로그인 없음).
            창을 열 때·'새로고침' 을 누를 때만 받는다. 번역은 배포자가 번역 묶음에 넣어 둔 공지 번역(pack/notices.json,
            tools/notice_pack.py)을 먼저 쓴다 — 같은 공지(cid+updatedAt)가 묶음에 있으면 본문을 받지도, 번역기를 부르지도
@@ -26,17 +33,20 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from tkinter import font as tkfont
 from tkinter import ttk
 
 import requests
+from PIL import Image, ImageTk
 
-from . import errlog, theme, version, winutil
+from . import capture, errlog, theme, version, winutil
 from . import mt as mt_mod
 from . import pack as pack_mod
 from . import textnorm as tn
+from .official import ENEMY_TABLE, GIMMICK_MARK, STAGE_TABLE, enemy_line_wanted, event_kinds
 
 BULLETIN_LIST = "https://ak-webview.hypergryph.com/api/game/bulletinList?target=Windows"
 BULLETIN_ITEM = "https://ak-webview.hypergryph.com/api/game/bulletin/{cid}"
@@ -50,8 +60,20 @@ SHORT = 14              # 이보다 짧고 문장 부호가 없는 줄은 이름
 VIA_LABELS = {"official": "공식", "pack": "묶음", "user": "내 용어", "cache": "저장됨", "mt": "기계 번역",
               "same": "", "missing": "번역 없음"}
 VIA_COLORS = dict(theme.SOURCE_COLORS, mt=theme.SOURCE_COLORS["cache"], missing=theme.ERROR)
-_LV = "<@lv."
+ENEMY_TAG = "enemy"
+ENEMY_LABEL = "적 도감"
+SEC_GIMMICK, SEC_ENEMY = "작전 기믹 · 규칙", "적 이름 · 능력"
+# 적 아이콘: 이벤트를 열 때 그 이벤트의 적 아이콘만 공개 저장소에서 받아 data/적아이콘 에 둔다 (프로그램·DB·배포판에는
+# 넣지 않는다. 사용자 결정 2026-12-02). 이미 받은 것은 다시 받지 않고, 못 받으면 글만 보인다
+ENEMY_ICON_URL = "https://raw.githubusercontent.com/yuanyan3060/ArknightsGameResource/main/enemy/{}.png"
+ICON_DIR = "적아이콘"
+ICON_SIZE = 52          # 원본 158x158 을 이 크기로 줄여 이름 줄 앞에 넣는다
+ICON_WORKERS = 3        # 동시에 받는 수
+ICON_MAX_BYTES = 2_000_000
+_ENEMY_ID = re.compile(r"enemy_[0-9a-z_]+")
 _SENTENCE_END = re.compile(r"(?<=[。！？；!?;])")
+_SRE = re.compile(r"act:act(\d+)sre")      # 복각 이벤트 ID ('act46sre'). 원본은 'act46side'
+_RERUN_MARK = re.compile(r"\s*[(（]\s*재개방\s*[)）]\s*$|\s+재개방$|\s*[·・]?\s*复刻$")
 
 
 # ------------------------------------------------------------------ 데이터 (스레드에서 부른다)
@@ -61,8 +83,12 @@ class Event:
     name: str           # 보일 이름 (한국어가 없으면 중국어)
     zh_name: str
     start: int
-    fresh: bool         # 한국 서버에 아직 없다
-    count: int
+    fresh: bool         # 한국 서버에 아직 없다 (복각이면 원본이 한국 서버에 없을 때만)
+    count: int          # 보일 글 수 (복각이면 원본 글까지)
+    origin: str = ""            # 복각이면 원본 이벤트 묶음 ('act:act46sre' → 'act:act46side')
+    origin_name: str = ""
+    origin_start: int = 0
+    complete: bool = True       # DB 가 공식 번역 있는 이벤트 글까지 담고 있다 (옛 DB 면 False)
 
 
 @dataclass
@@ -71,6 +97,10 @@ class Item:
     official: str | None = None
     ko: str | None = None
     via: str = "missing"
+    wanted: bool = True         # '빈 줄 기계 번역' 대상 (load_event 가 범위 안 글만 담으므로 지금은 늘 참)
+    label: str = ""             # 줄 앞에 붙일 맵 표기 ('OS-EX-1 맑은 물을 마셔라 · 하드')
+    bullet: bool | None = None  # None 이면 구역에 따라 (기믹 구역만 •). 적 능력 줄은 참
+    enemy_id: str = ""          # 적 이름 줄이면 그 적 ID (아이콘을 이름 앞에 넣는다)
 
 
 @dataclass
@@ -93,22 +123,110 @@ def _connect(res) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{res.db.path}?mode=ro", uri=True)
 
 
+def rerun_origins(groups: dict[str, tuple[str, int]]) -> dict[str, str]:
+    """{복각 이벤트 묶음: 원본 이벤트 묶음}. groups 는 {묶음: (이름, 시작 시각)} (이벤트 묶음만).
+
+    복각은 원본의 작전·글을 그대로 다시 쓰므로 제 글이 거의 없다. 원본은 이렇게 찾는다:
+      1. ID: 'act46sre' → 'act46side' (그 묶음이 있으면). 2021-07 이후 복각은 모두 이것으로 찾힌다.
+      2. 이름: '(재개방)'·'·复刻' 를 뗀 이름과 똑같은, 더 먼저 시작한 이벤트가 하나뿐이면 ('act5sre' → 'act11d0').
+      3. 그래도 없으면 뗀 이름으로 끝나는 이벤트가 하나뿐이면 ('오리지늄 더스트' → '오퍼레이션 오리지늄 더스트').
+    """
+    def is_rerun(tag: str, name: str) -> bool:
+        return bool(_SRE.fullmatch(tag) or _RERUN_MARK.search(name))
+
+    out: dict[str, str] = {}
+    for tag, (name, start) in groups.items():
+        name = (name or "").strip()
+        m = _SRE.fullmatch(tag)
+        if not m and not _RERUN_MARK.search(name):
+            continue
+        if m and f"act:act{m.group(1)}side" in groups:
+            out[tag] = f"act:act{m.group(1)}side"
+            continue
+        base = _RERUN_MARK.sub("", name).strip()
+        if not base:
+            continue
+        earlier = {t: (n or "").strip() for t, (n, s) in groups.items()
+                   if t != tag and (s or 0) < (start or 0) and not is_rerun(t, (n or "").strip())}
+        same = [t for t, n in earlier.items() if n == base]
+        if not same and len(base) >= 4:
+            same = [t for t, n in earlier.items() if n.endswith(base)]
+        if len(same) == 1:
+            out[tag] = same[0]
+    return out
+
+
 def list_events(res) -> list[Event]:
+    """이벤트 목록. 글 수(count)는 소식 창이 보이는 범위(작전 기믹·적 이름/능력)의 줄·적 수다."""
     db = _connect(res)
     try:
-        rows = db.execute(
-            "SELECT g.tag, g.name, g.sort, g.fresh, COUNT(t.k) FROM groups g JOIN tags t ON t.tag = g.tag "
-            "WHERE g.tag LIKE 'act:%' GROUP BY g.tag ORDER BY g.sort DESC").fetchall()
+        groups = db.execute("SELECT tag, name, sort, fresh FROM groups WHERE tag LIKE 'act:%'").fetchall()
+        rows = db.execute("SELECT g.tag, t.src, t.zh FROM tags g JOIN texts t ON t.k = g.k "
+                          "WHERE g.tag LIKE 'act:%' OR g.tag = ?", (ENEMY_TAG,)).fetchall()
+        try:
+            complete = bool(db.execute("SELECT value FROM meta WHERE name = 'tags_translated'").fetchone())
+        except sqlite3.Error:
+            complete = False
+        try:    # 맵 표가 있는 새 DB (build_db.STAGE_SCHEMA): 기믹은 작전 설명에서, 적은 작전에 나오는 적으로 센다
+            linked = bool(db.execute("SELECT value FROM meta WHERE name = 'stage_links'").fetchone())
+            stage_rows = db.execute("SELECT act, description FROM stages").fetchall() if linked else []
+            foe_rows = db.execute("SELECT DISTINCT s.act, se.enemy_id FROM stage_enemies se JOIN stages s "
+                                  "ON s.stage_id = se.stage_id").fetchall() if linked else []
+        except sqlite3.Error:
+            linked, stage_rows, foe_rows = False, [], []
     finally:
         db.close()
+    info = {tag: (name or tag[4:], int(start or 0), bool(fresh)) for tag, name, start, fresh in groups}
+    titles = {tn.key(name) for name, _s, _f in info.values()}
+    keys: dict[str, set[str]] = {}          # 묶음 → 보일 줄 키
+    if linked:
+        gimmicks, _names = event_kinds((STAGE_TABLE, desc) for _act, desc in stage_rows)
+        for tag, _src, _zh in rows:
+            keys.setdefault(tag, set())     # 글이 있는 묶음은 보일 글이 없어도 목록에 남는다
+        for act, desc in stage_rows:
+            keys.setdefault(act, set()).update({tn.key(line) for line in _lines(desc)} & gimmicks)
+        for act, enemy_id in foe_rows:
+            keys.setdefault(act, set()).add("enemy:" + enemy_id)
+        keys.pop(ENEMY_TAG, None)           # 적은 그 적이 나오는 이벤트 안에 보인다
+    else:
+        gimmicks, _names = event_kinds((src, zh) for tag, src, zh in rows if tag != ENEMY_TAG)
+        for tag, src, zh in rows:
+            lines = _lines(zh)
+            if src == ENEMY_TABLE or tag == ENEMY_TAG:
+                found = {tn.key(zh)} if len(lines) == 1 and enemy_line_wanted(zh) else set()
+            else:
+                found = {tn.key(line) for line in lines} & gimmicks
+            keys.setdefault(tag, set()).update(found - titles - {""})    # 범위 밖 글뿐인 묶음도 남는다 (글 수 0)
+    origins = rerun_origins({tag: (name, start) for tag, (name, start, _f) in info.items()})
+
+    def shown(name: str) -> str:
+        if tn.has_hangul(name):
+            return name
+        ko, _via = known(res, name)
+        return ko or name
+
     out = []
-    for tag, name, start, fresh, count in rows:
-        name = name or tag[4:]
-        shown = name
-        if not tn.has_hangul(name):
-            ko, _via = known(res, name)
-            shown = ko or name
-        out.append(Event(tag, shown, name, int(start or 0), bool(fresh), int(count)))
+    for tag, (name, start, fresh) in info.items():
+        origin = origins.get(tag, "")
+        if tag not in keys and origin not in keys:
+            continue        # 글이 하나도 없는 이벤트는 예전처럼 목록에 넣지 않는다 (범위 밖 글뿐이면 글 수 0 으로 넣는다)
+        own = keys.get(tag, set())
+        count = len(own | keys.get(origin, set())) if origin else len(own)
+        label = shown(name)
+        origin_name = origin_start = ""
+        if origin:
+            o_name, origin_start, o_fresh = info[origin]
+            origin_name = shown(o_name)
+            if not tn.has_hangul(name) and tn.has_hangul(origin_name):
+                # 한국 서버에 아직 없는 복각은 이름이 중국어뿐이다. 기계 번역('墟·复刻' → '시장·리메이크')보다
+                # 공식 원본 이름이 낫다 → '폐허 (재개방)'
+                label = f"{origin_name} (재개방)"
+            fresh = fresh and o_fresh       # 원본이 한국 서버에 나왔으면 복각 글도 공식 번역이 있다
+        out.append(Event(tag, label, name, start, fresh, count, origin, origin_name, int(origin_start or 0),
+                         complete))
+    out.sort(key=lambda e: e.start, reverse=True)
+    if keys.get(ENEMY_TAG):
+        out.insert(0, Event(ENEMY_TAG, ENEMY_LABEL, "", 0, True, len(keys[ENEMY_TAG]), complete=complete))
     return out
 
 
@@ -146,70 +264,157 @@ def known(res, zh: str, official: str | None = None, deep: bool = True) -> tuple
 
 
 def load_event(res, event: Event) -> EventDoc:
-    """이벤트 하나의 글을 구역으로 나눈다.
+    """이벤트 하나의 글 가운데 범위 안 글을 구역으로 나눈다: 작전 기믹·규칙 / 적 이름·능력.
+    맵 표가 있는 새 DB 면 _stage_sections 가, 옛 DB 면 아래처럼 글 모양으로 나눈다.
 
-    stage_table 은 작전 설명 전체(분위기 글 + 기믹 줄)와 그 줄 하나하나를 따로 담고 있어, 줄이 모두 따로 있는 여러 줄
-    글은 건너뛴다 (안 그러면 같은 기믹이 세 번씩 나온다). 기믹 줄(<@lv.*>)은 맨 앞 '기믹' 구역에 한 번씩만 모은다.
+    stage_table 은 작전 설명 전체(분위기 글 + 기믹 줄)와 그 줄 하나하나를 따로 담고 있다. 기믹은 여러 줄 글에서 첫 기믹
+    표시 줄부터 끝까지를 줄마다 한 번씩만 모으고 ('<@lv.fs>附加条件：</>' 처럼 제목만 있는 줄은 다음 줄과 한 항목),
+    같은 줄의 한 줄 글은 건너뛴다 (안 그러면 같은 기믹이 세 번씩 나온다). 분위기 줄·이벤트 화면 글 등은 보이지 않는다.
     """
+    # 복각은 제 글(복각 임무·화면 글 몇 줄)에 원본 이벤트의 글(작전·기믹)을 합쳐 보인다
+    tags = (event.tag, event.origin) if event.origin else (event.tag,)
+    marks = ",".join("?" * len(tags))
     db = _connect(res)
     try:
-        rows = db.execute("SELECT t.src, t.zh, t.ko FROM tags g JOIN texts t ON t.k = g.k WHERE g.tag = ? "
-                          "ORDER BY t.id", (event.tag,)).fetchall()
-        story = db.execute("SELECT COUNT(*) FROM story_tags WHERE tag = ?", (event.tag,)).fetchone()[0]
+        rows = db.execute(f"SELECT t.src, t.zh, t.ko FROM texts t WHERE t.k IN "
+                          f"(SELECT k FROM tags WHERE tag IN ({marks})) ORDER BY t.id", tags).fetchall()
+        story = db.execute(f"SELECT COUNT(*) FROM story_tags WHERE tag IN ({marks})", tags).fetchone()[0]
+        linked = _stage_rows(db, tags) if event.tag != ENEMY_TAG else None
     finally:
         db.close()
+    doc = EventDoc(event, story_files=story)
+    if linked is not None:
+        _stage_sections(res, doc, *linked)
+        fill(res, doc)
+        return doc
+    if event.tag == ENEMY_TAG:
+        # 적 도감 표 순서(이름 다음에 그 적의 능력 줄)대로. 배경 이야기는 뺀다
+        items = [Item(_plain(zh), ko) for _src, zh, ko in rows if len(_lines(zh)) == 1 and enemy_line_wanted(zh)]
+        if items:
+            doc.sections.append((SEC_ENEMY, items))
+        fill(res, doc)
+        return doc
     keys = {tn.key(zh) for _src, zh, _ko in rows}
+    gimmick_keys, name_keys = event_kinds((src, zh) for src, zh, _ko in rows)
+    titles = {tn.key(event.zh_name), tn.key(event.name)}    # 이벤트 이름은 창 제목에 있다
+
+    def whole(zh: str, ko: str | None) -> bool:
+        """공식 번역이 있는데 줄 단위로는 없는 여러 줄 글 (중국·한국 서버 줄 수가 달라 DB 가 줄로 나누지 못했다).
+        줄로 쪼개면 줄마다 '번역 없음' 이 되어 기계 번역까지 부르므로 통째로 공식 번역을 보인다.
+        2026-12-01 DB: 번역 있는 stage·activity 여러 줄 글 1,731개 중 103개 (기믹 줄이 든 것 26개)."""
+        lines = _lines(zh)
+        return bool(ko) and len(lines) > 1 and any(tn.key(line) and tn.key(line) not in keys for line in lines)
 
     gimmicks: dict[str, Item] = {}
-    for _src, zh, _ko in rows:
+    seen: set[str] = set()      # 이미 보인 줄의 키 (항목 안의 줄까지)
+
+    def add_gimmick(item: Item) -> None:
+        parts = {tn.key(line) for line in item.zh.split("\n")} - {""}
+        k = tn.key(item.zh)
+        if k and k not in gimmicks and not parts <= seen:
+            gimmicks[k] = item
+            seen.update(parts | {k})
+
+    # 1) 여러 줄 작전 설명의 기믹 부분 (줄로 나뉘지 않은 공식 번역 통짜 글은 분위기 글째 그대로 보인다)
+    for _src, zh, ko in rows:
         lines = _lines(zh)
-        i = 0
+        if len(lines) < 2 or not any(GIMMICK_MARK.search(line) for line in lines):
+            continue
+        if whole(zh, ko):
+            add_gimmick(Item(_plain(zh), ko))
+            continue
+        marked, i = False, 0
         while i < len(lines):
             line = lines[i]
-            if _LV in line:
+            marked = marked or bool(GIMMICK_MARK.search(line))
+            if marked:
                 plain = _plain(line)
-                # '<@lv.fs>附加条件：</>' 처럼 제목만 있는 줄은 다음 줄과 한 항목으로
                 if plain.endswith(("：", ":")) and i + 1 < len(lines):
                     plain = plain + "\n" + _plain(lines[i + 1])
                     i += 1
-                k = tn.key(plain)
-                if k and k not in gimmicks:
-                    gimmicks[k] = Item(plain)
+                add_gimmick(Item(plain))
             i += 1
-
-    gimmick_lines = {tn.key(line) for item in gimmicks.values() for line in item.zh.split("\n")} | set(gimmicks)
-
-    def covered(zh: str) -> bool:
-        lines = _lines(zh)
-        return len(lines) > 1 and all(tn.key(line) in keys or not tn.key(line) for line in lines)
-
-    stages, screens, others = [], [], []
+    # 2) 한 줄 글: 기믹 / 적 이름·능력. 범위 밖(이벤트 화면 글·분위기 글·아이템·구역)은 보이지 않는다.
+    #    작전 이름은 따로 보이지 않는다 (맵 표가 있는 새 DB 에서는 기믹 줄 앞의 맵 표기로만 쓴다)
+    enemies = []
     for src, zh, ko in rows:
         k = tn.key(zh)
-        if k in gimmicks or covered(zh):
+        if len(_lines(zh)) != 1 or not k or k in seen or k in titles or k in name_keys:
             continue
-        lines = _lines(zh)
-        rest = [line for line in lines if _LV not in line and tn.key(line) not in gimmick_lines]
-        if not rest:
-            continue
-        if len(rest) < len(lines):
-            # 분위기 글 + 기믹 줄로 된 작전 설명: 기믹 줄은 위 구역에 이미 있으니 빼고, 남은 줄은 줄마다 번역을 찾는다
-            item = Item(_plain("\n".join(rest)))
-        else:
-            item = Item(_plain(zh), ko)
-        if src == "excel:stage_table":
-            stages.append(item)
-        elif src == "excel:activity_table":
-            screens.append(item)
-        else:
-            others.append(item)
-    doc = EventDoc(event, story_files=story)
-    for title, items in (("작전 기믹 · 규칙", list(gimmicks.values())), ("작전 설명", stages),
-                         ("이벤트 화면 글", screens), ("아이템 · 구역", others)):
+        if src == ENEMY_TABLE:
+            if enemy_line_wanted(zh):
+                enemies.append(Item(_plain(zh), ko))
+                seen.add(k)
+        elif k in gimmick_keys:
+            add_gimmick(Item(_plain(zh), ko))
+    for title, items in ((SEC_GIMMICK, list(gimmicks.values())), (SEC_ENEMY, enemies)):
         if items:
             doc.sections.append((title, items))
     fill(res, doc)
     return doc
+
+
+def _stage_rows(db: sqlite3.Connection, tags: tuple) -> tuple[list, list] | None:
+    """맵 표(build_db.STAGE_SCHEMA)가 있는 DB 면 (이벤트의 작전들, 그 작전에 나오는 적의 도감 줄). 없으면 None."""
+    try:
+        if not db.execute("SELECT value FROM meta WHERE name = 'stage_links'").fetchone():
+            return None
+        marks = ",".join("?" * len(tags))
+        stages = db.execute(f"SELECT stage_id, base, code, name, description, hard FROM stages WHERE act IN ({marks}) "
+                            f"ORDER BY sort", tags).fetchall()
+        enemies = db.execute(
+            f"SELECT e.enemy_id, e.idx, e.zh FROM enemies e JOIN (SELECT se.enemy_id, MIN(s.sort) AS first "
+            f"FROM stage_enemies se JOIN stages s ON s.stage_id = se.stage_id WHERE s.act IN ({marks}) "
+            f"GROUP BY se.enemy_id) o ON o.enemy_id = e.enemy_id ORDER BY o.first, e.enemy_id, e.idx", tags).fetchall()
+    except sqlite3.Error:
+        return None
+    return stages, enemies
+
+
+def _stage_sections(res, doc: EventDoc, stages: list, enemies: list) -> None:
+    """맵 표로 구역을 만든다.
+
+    작전 기믹·규칙  작전 설명의 기믹 줄. 줄 앞에 어느 맵의 것인지 적는다 ('OS-EX-1 맑은 물을 마셔라 · 하드').
+                   같은 줄이 여러 맵에 나오면 한 번만, 맵 표기를 'OS-1 외 12곳' 처럼 줄인다
+    적 이름·능력     그 이벤트 작전에 나오는 적 (이름 줄 다음에 능력 줄). 배경 이야기는 적 표에 넣지 않았다
+    """
+    gimmick_keys, _names = event_kinds((STAGE_TABLE, desc) for _sid, _b, _c, _n, desc, _h in stages)
+    label_of: dict[str, str] = {}
+    order: dict[str, Item] = {}
+    where: dict[str, list[str]] = {}
+    for sid, _base, code, name, desc, hard in stages:
+        if sid not in label_of:
+            shown_name = (known(res, name)[0] or name) if name else ""
+            label_of[sid] = " ".join(p for p in (code, shown_name) if p) + (" · 하드" if hard else "")
+        lines = _lines(desc)
+        marked, i = False, 0
+        while i < len(lines):
+            line = lines[i]
+            marked = marked or bool(GIMMICK_MARK.search(line))
+            if marked or tn.key(line) in gimmick_keys:
+                plain = _plain(line)
+                if plain.endswith(("：", ":")) and i + 1 < len(lines):
+                    plain = plain + "\n" + _plain(lines[i + 1])
+                    i += 1
+                k = tn.key(plain)
+                if k:
+                    order.setdefault(k, Item(plain))
+                    if label_of[sid] not in where.setdefault(k, []):
+                        where[k].append(label_of[sid])
+            i += 1
+    items = []
+    for k, item in order.items():
+        maps = where[k]
+        item.label = maps[0] if len(maps) == 1 else f"{maps[0].split(' ')[0]} 외 {len(maps) - 1}곳"
+        items.append(item)
+    if items:
+        doc.sections.append((SEC_GIMMICK, items))
+    foes = []
+    for eid, idx, zh in enemies:
+        if enemy_line_wanted(zh):
+            foes.append(Item(_plain(zh), bullet=idx > 0, enemy_id="" if idx else eid))
+    if foes:
+        doc.sections.append((SEC_ENEMY, foes))
 
 
 def fill(res, doc: EventDoc) -> None:
@@ -223,10 +428,62 @@ def missing(doc: EventDoc) -> list[Item]:
     for _title, items in doc.sections:
         for item in items:
             k = tn.key(item.zh)
-            if not item.ko and k not in seen:
+            if not item.ko and item.wanted and k not in seen:
                 seen.add(k)
                 out.append(item)
     return out
+
+
+class EnemyIcons:
+    """적 아이콘 받기·캐시. 뒤 스레드에서 부른다 (get). 같은 적은 한 번만 받고, 받은 파일이 있으면 네트워크를 쓰지 않는다.
+    못 받은 적은 이번 실행 동안 다시 시도하지 않는다 (요청마다 한 번 더 시도)."""
+
+    def __init__(self, folder: str):
+        self.folder = folder
+        self.failed: set[str] = set()
+        self.lock = threading.Lock()
+        self.fetched = 0            # 이번 실행에서 네트워크로 받은 수 (시험용)
+
+    def path(self, enemy_id: str) -> str:
+        return os.path.join(self.folder, enemy_id + ".png")
+
+    def get(self, enemy_id: str) -> str | None:
+        if not _ENEMY_ID.fullmatch(enemy_id or ""):
+            return None
+        path = self.path(enemy_id)
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            return path
+        none = path + ".none"       # 저장소에 그림이 없는 적 (404). 다음 실행에도 다시 묻지 않는다
+        with self.lock:
+            if enemy_id in self.failed or os.path.exists(none):
+                return None
+        for _attempt in range(2):
+            try:
+                resp = requests.get(ENEMY_ICON_URL.format(enemy_id), headers=HEADERS, timeout=10)
+                if resp.status_code == 404:
+                    try:
+                        os.makedirs(self.folder, exist_ok=True)
+                        open(none, "wb").close()
+                    except OSError:
+                        pass
+                    break
+                resp.raise_for_status()
+                data = resp.content
+                if not data.startswith(b"\x89PNG") or len(data) > ICON_MAX_BYTES:
+                    break
+                os.makedirs(self.folder, exist_ok=True)
+                part = path + ".part"
+                with open(part, "wb") as f:
+                    f.write(data)
+                os.replace(part, path)
+                with self.lock:
+                    self.fetched += 1
+                return path
+            except (requests.RequestException, OSError):
+                continue
+        with self.lock:
+            self.failed.add(enemy_id)
+        return None
 
 
 # ------------------------------------------------------------------ 공지
@@ -539,6 +796,12 @@ class NewsWindow:
         self.ev_busy = False
         self.tx_busy = False
         self.closed = False
+        # 적 아이콘: 받는 일은 뒤 스레드 몇 개로, 그림(PhotoImage)은 주 스레드에서 만들어 참조를 붙잡아 둔다
+        self.icons = EnemyIcons(os.path.join(data_dir, ICON_DIR))
+        self._icon_pool = ThreadPoolExecutor(ICON_WORKERS, thread_name_prefix="enemy-icon")
+        self._photos: dict[str, ImageTk.PhotoImage] = {}
+        self._icon_gen = 0              # 이벤트를 바꿀 때마다 올린다 (지난 이벤트의 받기 결과는 버린다)
+        self._icon_asked: set[str] = set()
         self._title_job = False
 
         win = self.win = tk.Toplevel(master)
@@ -584,6 +847,8 @@ class NewsWindow:
         self.show_zh = tk.BooleanVar(value=bool(self.cfg.get("news_show_zh", False)))
         ttk.Checkbutton(bar, text="맨 위에", variable=self.topmost,
                         command=self._on_topmost).pack(side="right", padx=(0, 10))
+        # 이 창은 캡처에서 빠져 있어(엔진이 이 창의 중국어를 읽지 않게) 보통 스크린샷에 검게 나온다. 이 버튼이 대신 찍는다
+        ttk.Button(bar, text="이 창 캡처", command=self._shot).pack(side="right", padx=(0, 10))
         ttk.Checkbutton(bar, text="원문 같이 보기", variable=self.show_zh,
                         command=self._on_show_zh).pack(side="right", padx=(0, 10))
 
@@ -682,9 +947,6 @@ class NewsWindow:
         ttk.Button(row, text="전체 복사", style="Link.TButton",
                    command=lambda: self._copy(self.no_text)).pack(side="right")
         self.no_text = self._reader(right)
-        self._message(self.no_text, "게임 공지 창과 같은 공개 공지 목록을 받는 중입니다.\n번역 묶음에 들어 있는 공지는 그 번역을 "
-                                    "씁니다. 묶음에 아직 없는 새 공지만 목록 제목과 고른 공지를 기계 번역합니다 "
-                                    "(설정 탭에서 고른 번역기, 번역은 data\\공지번역.json 에 저장해 다시 쓰지 않습니다).")
 
     def _build_paste(self, parent) -> None:
         box = ttk.Frame(parent, style="Card.TFrame")
@@ -740,6 +1002,7 @@ class NewsWindow:
         self.ev_stop.set()
         self.no_stop.set()
         self.tx_stop.set()
+        self._icon_pool.shutdown(wait=False, cancel_futures=True)
         self.cfg["news_show_zh"] = self.show_zh.get()
         self.cfg["news_topmost"] = self.topmost.get()
         try:
@@ -753,6 +1016,32 @@ class NewsWindow:
 
     def _on_topmost(self) -> None:
         self.win.attributes("-topmost", self.topmost.get())
+
+    def _shot(self) -> None:
+        """이 창을 한 장 찍어 클립보드에 넣는다 (캡처 제외는 이 순간만 푼다)."""
+        rect = winutil.frame_rect(self.hwnd) if self.hwnd else None
+        if not rect:
+            self.status.set("창 위치를 알 수 없어 캡처하지 못했습니다.")
+            return
+        was_excluded = self.capture_excluded
+        try:
+            self.win.lift()
+            if was_excluded:
+                winutil.exclude_from_capture(self.hwnd, False)
+            self.win.update()
+            time.sleep(0.15)
+            img = capture.grab(rect)
+        except Exception as exc:
+            errlog.write("소식 창 캡처 실패", True, note=str(exc))
+            self.status.set(f"창을 찍지 못했습니다: {exc}")
+            return
+        finally:
+            if was_excluded:
+                winutil.exclude_from_capture(self.hwnd, True)
+        if capture.copy_to_clipboard(img):
+            self.status.set("창을 클립보드에 복사했습니다.")
+        else:
+            self.status.set("클립보드에 복사하지 못했습니다 (다른 프로그램이 클립보드를 쓰는 중일 수 있습니다).")
 
     def _on_show_zh(self) -> None:
         self._draw_event()
@@ -786,6 +1075,8 @@ class NewsWindow:
             if q and q not in e.name.lower() and q not in e.zh_name.lower():
                 continue
             label = ("● " if e.fresh else "   ") + e.name
+            if e.origin and not _RERUN_MARK.search(e.name):
+                label += " (재개방)"     # 'act46sre' 는 이름이 원본과 똑같다
             tree.insert("", "end", iid=str(n), text=label, values=(_date(e.start),),
                         tags=("fresh" if e.fresh else "old",))
         if picked and tree.exists(picked[0]):
@@ -809,6 +1100,8 @@ class NewsWindow:
     def _got_event(self, doc: EventDoc) -> None:
         if doc.event.tag != self._event_pick:
             return      # 그 사이 다른 이벤트를 골랐다
+        self._icon_gen += 1
+        self._icon_asked = set()
         self.doc = doc
         self._draw_event()
 
@@ -820,20 +1113,35 @@ class NewsWindow:
         y = text.yview()[0]
         e = doc.event
         self._begin(text)
+        for mark in [m for m in text.mark_names() if m.startswith("icon:")]:
+            text.mark_unset(mark)     # 지난 그리기의 아이콘 자리
         text.insert("end", e.name + "\n", "h1")
-        meta = [f"시작 {_date(e.start)}" if e.start > 0 else "", "한국 서버 미출시" if e.fresh else "한국 서버 출시됨"]
+        meta = [f"시작 {_date(e.start)}" if e.start > 0 else ""]
+        if e.origin:
+            when = f", {_date(e.origin_start)}" if e.origin_start > 0 else ""
+            meta.append(f"복각 · 원본: {e.origin_name}{when}"
+                        + (" (한국 서버 미출시)" if e.fresh else " (한국 서버 출시됨 — 공식 번역)"))
+        else:
+            meta.append("한국 서버 미출시" if e.fresh else "한국 서버 출시됨")
         if e.zh_name != e.name:
             meta.append(e.zh_name)
         if doc.story_files:
             meta.append(f"스토리 {doc.story_files}편 (게임 중 '스토리' 탭에서 번역문으로 볼 수 있습니다)")
         text.insert("end", "   ".join(m for m in meta if m) + "\n", "meta")
+        if not e.complete and (e.origin or not e.fresh or doc.sections):
+            # 옛 공식 데이터는 번역이 없는 글만 이벤트에 묶어 두었다 (공식 번역이 있는 기믹·설명은 빠진다)
+            text.insert("end", "이 공식 데이터에는 공식 번역이 있는 이벤트 글이 빠져 있습니다. 데이터 탭에서 공식 데이터를 "
+                               "새로 받으면 모두 보입니다.\n", "missing")
         if not doc.sections:
             text.insert("end", "\n이 이벤트에는 표시할 설명 글이 없습니다.", "missing")
         for title, items in doc.sections:
             text.insert("end", f"{title}  ({len(items)})\n", "h2")
             for item in items:
-                self._item(text, item.zh, item.ko, item.via, bullet=title.startswith("작전 기믹"))
+                bullet = title.startswith("작전 기믹") if item.bullet is None else item.bullet
+                self._item(text, item.zh, item.ko, item.via, bullet=bullet, label=item.label,
+                           enemy_id=item.enemy_id)
         self._end(text, y)
+        self._want_icons(doc)
         left = len(missing(doc))
         self.mt_btn.configure(text=f"빈 줄 기계 번역 ({left}줄)",
                               state="normal" if left and not self.ev_busy else "disabled")
@@ -842,12 +1150,25 @@ class NewsWindow:
         else:
             self.mt_box.pack_forget()
 
-    def _item(self, text: tk.Text, zh: str, ko: str | None, via: str, bullet: bool = False) -> None:
+    def _item(self, text: tk.Text, zh: str, ko: str | None, via: str, bullet: bool = False,
+              label: str = "", enemy_id: str = "") -> None:
+        if enemy_id:    # 적 이름 줄: 받아 둔 아이콘을 앞에 넣고, 아직이면 자리(표지)만 두었다가 받는 대로 끼워 넣는다
+            photo = self._photos.get(enemy_id)
+            if photo is not None:
+                text.image_create("end", image=photo, padx=4, pady=2, align="center")
+            else:
+                mark = "icon:" + enemy_id
+                text.mark_set(mark, "end-1c")
+                text.mark_gravity(mark, "left")
         short = len(zh) <= SHORT and "\n" not in zh and not re.search(r"[。，！？；：,.!?;]", zh)
         head = "• " if bullet else ""
         if bullet:      # '제한 조건:' 처럼 제목만 있는 첫 줄은 내용과 한 줄로
             ko = re.sub(r"([:：])\n", r"\1 ", ko) if ko else ko
             zh = re.sub(r"([:：])\n", r"\1", zh)
+        if label:       # 어느 맵의 기믹인지 ('[OS-EX-1 맑은 물을 마셔라 · 하드] ')
+            text.insert("end", head)
+            text.insert("end", f"[{label}] ", "meta")
+            head = ""
         if ko:
             text.insert("end", head + ko, ("name",) if short and not bullet else ())
         else:
@@ -855,6 +1176,50 @@ class NewsWindow:
         text.insert("end", "\n")
         if self.show_zh.get() and ko and via != "same":
             text.insert("end", zh + "\n", "zh")
+
+    def _want_icons(self, doc: EventDoc) -> None:
+        """이 이벤트의 적 아이콘 가운데 아직 없는 것을 받으러 보낸다 (이미 보낸 것은 다시 보내지 않는다)."""
+        gen = self._icon_gen
+        for _title, items in doc.sections:
+            for item in items:
+                eid = item.enemy_id
+                if eid and eid not in self._photos and eid not in self._icon_asked:
+                    self._icon_asked.add(eid)
+                    try:
+                        self._icon_pool.submit(self._icon_work, gen, eid)
+                    except RuntimeError:    # 창을 닫는 중
+                        return
+
+    def _icon_work(self, gen: int, enemy_id: str) -> None:
+        if self.closed or gen != self._icon_gen:
+            return      # 그 사이 다른 이벤트를 골랐다
+        path = self.icons.get(enemy_id)
+        if not path or self.closed:
+            return      # 못 받았으면 글만 보인다
+        try:
+            with Image.open(path) as im:
+                img = im.convert("RGBA").resize((ICON_SIZE, ICON_SIZE), Image.LANCZOS)
+        except (OSError, ValueError):
+            return
+        self._ui(self._icon_ready, gen, enemy_id, img)
+
+    def _icon_ready(self, gen: int, enemy_id: str, img) -> None:
+        if self.closed:
+            return
+        text = self.ev_text
+        if enemy_id not in self._photos:
+            # 글 상자 바탕색에 미리 합성해 둔다 (투명한 가장자리가 어두운 테마에서 흰 테두리로 보이지 않게)
+            r, g, b = (v // 257 for v in self.win.winfo_rgb(text.cget("background")))
+            base = Image.new("RGBA", img.size, (r, g, b, 255))
+            base.alpha_composite(img)
+            self._photos[enemy_id] = ImageTk.PhotoImage(base.convert("RGB"), master=self.win)
+        mark = "icon:" + enemy_id
+        if gen != self._icon_gen or mark not in text.mark_names():
+            return
+        text.configure(state="normal")
+        text.image_create(mark, image=self._photos[enemy_id], padx=4, pady=2, align="center")
+        text.mark_unset(mark)
+        text.configure(state="disabled")
 
     def _mt_event(self) -> None:
         if not self.doc or self.ev_busy:

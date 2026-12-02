@@ -458,6 +458,74 @@ CREATE VIRTUAL TABLE fts USING fts5(k, tokenize='trigram', content='', detail='n
 """
 
 
+# 소식 창 이벤트 탭이 기믹을 맵(작전)별로, 적을 그 적이 나오는 이벤트에 붙여 보이려고 쓰는 표 (meta 'stage_links').
+#   stages         이벤트 작전 하나. base = 같은 맵의 보통 작전 ('act46side_ex01#f#' 하드 → 'act46side_ex01'), hard = 하드(突袭)
+#   stage_enemies  작전에 나오는 적 (cn/gamedata/levels/activities/*.json 의 enemyDbRefs. 그 폴더를 안 받았으면 비어 있다)
+#   enemies        적 도감 글: idx 0 = 이름, 1.. = 능력·특성 줄 (abilityList). 번역은 texts 에서 글 키로 찾는다
+STAGE_SCHEMA = """
+CREATE TABLE stages(stage_id TEXT PRIMARY KEY, act TEXT, base TEXT, code TEXT, name TEXT, description TEXT,
+                    hard INTEGER, sort INTEGER);
+CREATE INDEX stages_act ON stages(act);
+CREATE TABLE stage_enemies(stage_id TEXT NOT NULL, enemy_id TEXT NOT NULL, PRIMARY KEY(stage_id, enemy_id)) WITHOUT ROWID;
+CREATE TABLE enemies(enemy_id TEXT NOT NULL, idx INTEGER NOT NULL, zh TEXT NOT NULL, PRIMARY KEY(enemy_id, idx)) WITHOUT ROWID;
+"""
+
+
+def collect_stages(raw: str, owners: "Owners") -> dict[str, list[tuple]]:
+    """이벤트 작전과 거기 나오는 적. {'stages': [...], 'stage_enemies': [...], 'enemies': [...]} (STAGE_SCHEMA 의 행).
+    표가 없거나 모양이 바뀌었으면 빈 목록 (소식 창은 예전처럼 글 모양으로 나눈다)."""
+    excel = os.path.join(raw, "cn", "gamedata", "excel")
+    try:
+        stages = read_json(os.path.join(excel, "stage_table.json")).get("stages") or {}
+        enemy_data = read_json(os.path.join(excel, "enemy_handbook_table.json")).get("enemyData") or {}
+    except (OSError, ValueError, AttributeError):
+        return {"stages": [], "stage_enemies": [], "enemies": []}
+    levels = os.path.join(raw, "cn", "gamedata", "levels")
+    stage_rows, link_rows, wanted = [], [], set()
+    for sort, (sid, st) in enumerate(stages.items()):
+        if not isinstance(st, dict):
+            continue
+        act = owners.tag("stage_table", ("stages", sid))
+        if not act or not act.startswith("act:"):
+            continue
+        hard = "#f#" in sid or st.get("difficulty") == "FOUR_STAR"
+        name, desc = st.get("name"), st.get("description")
+        stage_rows.append((sid, act, sid.replace("#f#", ""), st.get("code") or "",
+                           name if isinstance(name, str) else "", desc if isinstance(desc, str) else "",
+                           int(hard), sort))
+        level = st.get("levelId")
+        path = os.path.join(levels, *level.lower().split("/")) + ".json" if isinstance(level, str) else ""
+        if path and os.path.exists(path):
+            try:
+                refs = read_json(path).get("enemyDbRefs") or []
+            except (OSError, ValueError, AttributeError):
+                refs = []
+            for ref in refs:
+                eid = ref.get("id") if isinstance(ref, dict) else None
+                if isinstance(eid, str) and eid in enemy_data:
+                    link_rows.append((sid, eid))
+                    wanted.add(eid)
+    enemy_rows = []
+    for eid in sorted(wanted):
+        entry = enemy_data[eid]
+        lines = [entry.get("name")] + [a.get("text") for a in entry.get("abilityList") or [] if isinstance(a, dict)]
+        enemy_rows += [(eid, i, zh) for i, zh in enumerate(lines) if isinstance(zh, str) and zh.strip()]
+    return {"stages": stage_rows, "stage_enemies": sorted(set(link_rows)), "enemies": enemy_rows}
+
+
+def write_stage_tables(db: sqlite3.Connection, data: dict[str, list[tuple]]) -> None:
+    db.executescript(STAGE_SCHEMA)
+    db.executemany("INSERT OR REPLACE INTO stages VALUES(?,?,?,?,?,?,?,?)", data["stages"])
+    db.executemany("INSERT OR IGNORE INTO stage_enemies VALUES(?,?)", data["stage_enemies"])
+    db.executemany("INSERT OR REPLACE INTO enemies VALUES(?,?,?)", data["enemies"])
+    db.execute("INSERT OR REPLACE INTO meta VALUES('stage_links', ?)",
+               (f"{len(data['stages'])},{len(data['stage_enemies'])}",))
+
+
+# 번역 여부와 상관없이 tags 에 남기는 묶음 (소식 창 이벤트 탭). meta 'tags_translated' 에 적어 새 DB 임을 알린다
+TAGGED_ALWAYS = ("act:",)
+
+
 def _ambiguous(k: str, bucket: collections.Counter) -> bool:
     """'不。' 는 대사마다 다르게 옮겨져서 맥락 없이 하나를 고르면 틀린다 ('응……').
 
@@ -469,7 +537,8 @@ def _ambiguous(k: str, bucket: collections.Counter) -> bool:
 
 
 def write_db(out: str, c: Collector, files: list[str], rows: list[tuple], story_tags: list[tuple],
-             groups: list[tuple], chars: list[tuple], meta: dict, recruit_rows: tuple = ([], [])) -> None:
+             groups: list[tuple], chars: list[tuple], meta: dict, recruit_rows: tuple = ([], []),
+             stage_data: dict | None = None) -> None:
     tmp = out + ".building"
     if os.path.exists(tmp):
         os.remove(tmp)
@@ -484,10 +553,14 @@ def write_db(out: str, c: Collector, files: list[str], rows: list[tuple], story_
                 ko = None
             texts.append((i, k, c.zh_of[k], ko, c.src_of[k]))
         db.executemany("INSERT INTO texts VALUES(?,?,?,?,?)", texts)
-        # 미리 번역 묶음은 번역이 없는 글에만 필요하다
+        # 미리 번역 묶음은 번역이 없는 글에만 필요하다. 다만 이벤트 묶음('act:')은 소식 창 이벤트 탭이 그 이벤트의 글을
+        # 모아 보이므로 공식 번역이 있는 글도 남긴다 — 안 그러면 한국 서버에 나온 이벤트와 그 복각(act46sre → act46side)은
+        # 기믹·작전 설명이 하나도 안 보인다. 번역 있는 글은 ko 가 있어 미리 번역(untranslated_tagged, ko IS NULL)에 안 든다
         untranslated = {t[1] for t in texts if t[3] is None}
         db.executemany("INSERT INTO tags VALUES(?,?)",
-                       ((k, tag) for k, tags in c.tags.items() if k in untranslated for tag in tags))
+                       ((k, tag) for k, tags in c.tags.items() for tag in tags
+                        if k in untranslated or tag.startswith(TAGGED_ALWAYS)))
+        db.execute("INSERT INTO meta VALUES('tags_translated', ?)", (",".join(TAGGED_ALWAYS),))
         db.executemany(
             "INSERT INTO fts(rowid, k) VALUES(?,?)",
             ((t[0], t[1]) for t in texts if len(t[1]) >= FTS_MIN),
@@ -511,6 +584,8 @@ def write_db(out: str, c: Collector, files: list[str], rows: list[tuple], story_
         db.executemany("INSERT OR REPLACE INTO recruit_ops VALUES(?,?,?)", recruit_rows[0])
         db.executemany("INSERT OR REPLACE INTO recruit_tags VALUES(?,?)", recruit_rows[1])
         db.executemany("INSERT INTO meta VALUES(?,?)", ((k, str(v)) for k, v in meta.items()))
+        if stage_data is not None:
+            write_stage_tables(db, stage_data)
     db.execute("INSERT INTO fts(fts) VALUES('optimize')")
     db.commit()
     db.execute("VACUUM")
@@ -566,7 +641,10 @@ def build(raw: str, i18n: str, out: str, revision: str = "") -> dict:
                                              c.zh_of.values())
     meta["recruit_rule"] = json.dumps(rule, ensure_ascii=False)
     print(f"  공개모집 오퍼레이터 {len(ops)}명, 태그 {len(tag_rows)}개")
-    write_db(out, c, files, rows, story_tags, groups, owners.char_names, meta, (ops, tag_rows))
+    stage_data = collect_stages(raw, owners)
+    print(f"  이벤트 작전 {len(stage_data['stages']):,}개, 작전-적 연결 {len(stage_data['stage_enemies']):,}개 "
+          f"(적 {len({r[0] for r in stage_data['enemies']}):,})")
+    write_db(out, c, files, rows, story_tags, groups, owners.char_names, meta, (ops, tag_rows), stage_data)
     shown = {k: v for k, v in meta.items() if k not in ("charset", "rare")}
     print(f"완료 {time.time() - started:.0f}초, {os.path.getsize(out) / 1e6:.0f}MB: {shown}")
     return meta

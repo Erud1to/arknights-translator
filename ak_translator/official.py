@@ -456,6 +456,24 @@ class OfficialDB:
             return []
         return [r[0] for r in rows if "\n" not in r[0] and "\\n" not in r[0]]
 
+    def event_targets(self) -> set[str]:
+        """번역 묶음이 번역할 이벤트 글(이벤트 이름·작전 이름·작전 기믹 줄)의 키. event_kinds() 를 DB 전체의 이벤트·작전 글로
+        부른다. 공식 번역이 있는 여러 줄 글도 넣어야 그 안의 줄이 기믹인지 분위기 글인지 안다. 1초쯤 걸린다."""
+        gimmicks, names = self.event_kinds()
+        # 이벤트 이름도 넣는다 (소식 창 이벤트 목록·game_update 요약이 묶음 번역으로 중국어 이름을 한국어로 보인다)
+        titles = {tn.key(name) for tag, (name, _sort, _fresh) in self.group_info().items() if tag.startswith("act:")}
+        return gimmicks | names | {k for k in titles if k}
+
+    def event_kinds(self) -> tuple[set[str], set[str]]:
+        """(기믹 줄 키, 작전 이름 키). 이벤트 묶음(act:)에 든 글 + 작전 표 글 + 기믹 표시가 든 글로 가른다."""
+        try:
+            rows = self._db().execute(
+                "SELECT t.src, t.zh FROM tags g JOIN texts t ON t.k = g.k WHERE g.tag LIKE 'act:%' "
+                "UNION SELECT src, zh FROM texts WHERE src = 'excel:stage_table' OR zh LIKE '%<@lv.%'").fetchall()
+        except sqlite3.Error:
+            return set(), set()
+        return event_kinds(rows)
+
     def untranslated_templates(self) -> list[tuple[str, str]]:
         """(틀 원문, 표). 숫자가 바뀌는 글 가운데 한국 서버에 없는 것 (스킬·재능·모듈·기반시설·유물 설명 등).
         자주 보는 것부터: 스킬 → 오퍼레이터(재능·특성) → 모듈 → 기반시설 → 나머지."""
@@ -581,3 +599,92 @@ class OfficialDB:
 
 def _clean_zh(text: str) -> str:
     return re.sub(r"\{@[A-Za-z_]+\}", "博士", tn.strip_rich(text)).strip()
+
+
+# 이벤트 글 가운데 번역 묶음이 번역하는 것: 작전 이름과 작전 기믹·규칙 줄 (배포자 결정 2026-12-01). 이벤트 화면 글·
+# 작전 분위기 글·임무·상점·아이템·구역 이름·적 도감은 번역하지 않는다. DB 에는 글이 어느 칸(name·description)에서
+# 왔는지가 없어 글 모양으로 가른다 — tools/build_pack.collect 와 소식 창 이벤트 탭(news.list_events·load_event, 보일 글)이 같이 쓴다
+STAGE_TABLE = "excel:stage_table"
+ENEMY_TABLE = "excel:enemy_handbook_table"
+# 이벤트 묶음 글 가운데 작전 표 글이 아닌 것 (이벤트 화면·임무·상점 / 아이템 / 구역). stage_source 참고
+NOT_STAGE_SOURCES = {"excel:activity_table", "excel:item_table", "excel:zone_table", ENEMY_TABLE}
+_LEVEL = re.compile(r"(?i)lv\.?\s*\d|精英\s*\d")   # 작전 표의 권장 레벨 '精英1 LV.30'
+# 작전 설명 안의 기믹 줄 표시 ('<@lv.item><战壕></>…', '<@lv.fs>附加条件：</>…', 새 이벤트의 '<@dp.level.raid>附加条件：</>').
+# '<@lv.sp>' 는 분위기 글 안의 강조, '<@dp.level.dis>' 는 분위기 글 자체라 뺀다 (2026-12-01 DB 의 표시 종류를 세어 정함)
+GIMMICK_MARK = re.compile(r"<@(?:lv\.(?!sp>)|rolv\.|dp\.level\.(?:raid|rich)>|vecbreakv2\.|level\.highlight>)")
+STAGE_NAME_MAX = 16          # 작전 이름 글자 수 상한 (가장 긴 공식 작전 이름이 이 정도)
+_NOT_STAGE_NAME = re.compile(r"[。；;<>{}]")   # 문장 끝·'<景观喷泉>' 같은 기믹 용어·자리표시자가 든 글은 이름이 아니다
+_TERM = re.compile(r"<[^<>]+>")                 # 태그를 뗀 뒤에도 남는 '<活性躁乱>' 꼴 기믹 용어
+
+
+def _event_lines(text: str) -> list[str]:
+    return [line for line in (text or "").replace("\\n", "\n").split("\n") if line.strip()]
+
+
+def stage_source(src: str) -> bool:
+    """작전 표에서 왔을 수 있는 글인가. texts.src 는 그 글이 처음 나온 표(표 이름 순)라서, 작전 표 글도 같은 글이 든
+    retro_table(복각)·main_text·climb_tower_table 등으로 적혀 있다 (설산 강림 act46side 의 작전 글은 모두 retro_table).
+    이벤트 묶음의 글은 activity·item·stage·zone 표에서만 오므로, 이벤트 화면·아이템·구역 표가 아니면 작전 표 글로 본다."""
+    return src not in NOT_STAGE_SOURCES
+
+
+def event_targets(rows) -> set[str]:
+    """(표, 원문) 들에서 작전 이름·기믹 줄의 키 (textnorm.key)."""
+    gimmicks, names = event_kinds(rows)
+    return gimmicks | names
+
+
+def event_kinds(rows) -> tuple[set[str], set[str]]:
+    """(표, 원문) 들에서 (기믹 줄 키, 작전 이름 키).
+
+    기믹  기믹 표시(GIMMICK_MARK)가 든 줄. 여러 줄 작전 설명에서는 첫 표시 줄부터 끝까지 (분위기 글이 앞, 기믹·추가
+          조건이 뒤다. '<@lv.fs>附加条件：</>' 다음 줄 '敌人移动速度与生命值提升' 처럼 표시가 없는 규칙 줄도 기믹이다).
+          작전 표의 한 줄 글 가운데 '<绒绒云团>' 같은 기믹 용어가 든 것도 (분위기 줄이 아니면)
+    이름  작전 표 글(stage_source)의 한 줄 글 가운데 짧고(STAGE_NAME_MAX) 문장 끝·기믹 용어·권장 레벨('精英1 LV.30')이
+          없으며, 어느 여러 줄 작전 설명의 분위기 줄도 아닌 것. 이 모양의 돌격전 추가 조건('所有敌人生命值提升')도 들어오는데,
+          그것도 작전 규칙이다
+    """
+    gimmicks: set[str] = set()
+    prose: set[str] = set()      # 여러 줄 작전 설명의 분위기 줄
+    singles: list[str] = []
+    for src, zh in rows:
+        lines = _event_lines(zh)
+        if len(lines) == 1:
+            if GIMMICK_MARK.search(lines[0]):
+                gimmicks.add(tn.key(lines[0]))
+            elif stage_source(src):
+                singles.append(lines[0])
+            continue
+        if not stage_source(src) and not any(GIMMICK_MARK.search(line) for line in lines):
+            continue
+        marked = False
+        for line in lines:
+            marked = marked or bool(GIMMICK_MARK.search(line))
+            (gimmicks if marked else prose).add(tn.key(line))
+    names = set()
+    for line in singles:
+        plain = tn.strip_rich(line).strip()
+        k = tn.key(plain)
+        if not k or k in prose:
+            continue
+        if _TERM.search(plain):
+            gimmicks.add(k)     # '<绒绒云团>中不再出现<干扰装置>': 기믹 용어가 든 줄은 표시가 없어도 작전 규칙이다
+        elif (len(plain) <= STAGE_NAME_MAX and not _NOT_STAGE_NAME.search(plain) and not _LEVEL.search(plain)
+              and tn.has_cjk(plain)):
+            names.add(k)
+    gimmicks.discard("")
+    return gimmicks, names - gimmicks - {""}
+
+
+_SENTENCE_TAIL = re.compile(r"[。！？!?…][”’\"」』）)]*$")
+
+
+def enemy_line_wanted(zh: str) -> bool:
+    """적 도감 글 가운데 번역 묶음이 번역하는 것: 적 이름과 능력·특성 줄 (배경 이야기는 뺀다).
+
+    DB 에 칸(name·description·abilityList) 구분이 없어 글 끝으로 가른다 (2026-12-01 DB 적 도감 600줄을 보고 정함).
+    배경 이야기는 문장이라 '。！？…' 로 끝나고 ('“绝非代表新生与蜕变。”' 처럼 따옴표가 뒤에 붙기도 한다),
+    이름('“地钻”', '卡德霍，黑流之源')과 능력 줄('受到的法术伤害大幅降低，日蚀信仰的增长速度降低')은 문장 부호로 끝나지
+    않는다. '【郁结的发抒】…造成一定法术伤害。' 처럼 【기술 이름】으로 시작하는 능력 줄은 '。' 로 끝나도 넣는다."""
+    plain = re.sub(r"\s+", " ", tn.strip_rich(zh)).strip()
+    return bool(plain) and (plain.startswith("【") or not _SENTENCE_TAIL.search(plain))

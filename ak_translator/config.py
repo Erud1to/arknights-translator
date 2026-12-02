@@ -49,9 +49,9 @@ DEFAULTS = {
     # 게임 창 제목에 이 글자가 있으면 그 창을 게임으로 본다 (기본 탐색이 못 찾을 때 쓰는 대비책. 비우면 쓰지 않음)
     "game_title": "",
     "panel_geometry": "",
-    # peek: 누르고 있는 동안 번역문을 숨겨 원문을 본다
+    # peek: 누르고 있는 동안 번역문을 숨겨 원문을 본다. capture: 문제 화면 저장, shot: 번역이 얹힌 화면 한 장 캡처
     "hotkeys": {"translate": "ctrl+alt+t", "toggle": "ctrl+alt+h", "capture": "ctrl+alt+s",
-                "quit": "ctrl+alt+q", "peek": "ctrl+alt+o"},
+                "quit": "ctrl+alt+q", "peek": "ctrl+alt+o", "shot": "ctrl+alt+p"},
 }
 
 

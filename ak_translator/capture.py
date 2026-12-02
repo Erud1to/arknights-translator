@@ -44,18 +44,27 @@ def grab(region: tuple[int, int, int, int]) -> Image.Image:
 
 
 def copy_to_clipboard(img: Image.Image) -> bool:
-    """이미지를 Windows 클립보드에 넣는다 (CF_DIB). 바로 붙여넣기 할 수 있게."""
+    """이미지를 Windows 클립보드에 넣는다 (CF_DIB, 받는 프로그램이 알면 PNG 도). 바로 붙여넣기 할 수 있게.
+    CF_DIB 가 들어가면 성공이다. PNG 는 덤이라 실패해도 넘어간다."""
     import ctypes
     import io
+    import time
     from ctypes import wintypes
 
     try:
+        rgb = img.convert("RGB")
         buf = io.BytesIO()
-        img.convert("RGB").save(buf, "BMP")
+        rgb.save(buf, "BMP")
         # BMP 파일 헤더 14바이트를 뗀 나머지가 DIB
         dib = buf.getvalue()[14:]
     except Exception:
         return False
+    try:
+        buf = io.BytesIO()
+        rgb.save(buf, "PNG", compress_level=1)
+        png = buf.getvalue()
+    except Exception:
+        png = None
 
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
@@ -74,28 +83,44 @@ def copy_to_clipboard(img: Image.Image) -> bool:
     user32.OpenClipboard.argtypes = [wintypes.HWND]
     user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
     user32.SetClipboardData.restype = wintypes.HANDLE
+    user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterClipboardFormatW.restype = wintypes.UINT
 
-    try:
-        if not user32.OpenClipboard(None):
+    def put(fmt: int, data: bytes) -> bool:
+        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not handle:
             return False
-        handle = None
         try:
-            user32.EmptyClipboard()
-            handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib))
-            if not handle:
-                return False
             ptr = kernel32.GlobalLock(handle)
             if not ptr:
                 return False
-            ctypes.memmove(ptr, dib, len(dib))
+            ctypes.memmove(ptr, data, len(data))
             kernel32.GlobalUnlock(handle)
-            if not user32.SetClipboardData(CF_DIB, handle):
+            if not user32.SetClipboardData(fmt, handle):
                 return False
             handle = None  # 성공하면 소유권이 시스템으로 넘어간다
             return True
         finally:
             if handle:
                 kernel32.GlobalFree(handle)
+
+    try:
+        # 다른 프로그램(클립보드 기록 등)이 잠깐 열고 있을 수 있어 몇 번 더 해 본다
+        for _ in range(10):
+            if user32.OpenClipboard(None):
+                break
+            time.sleep(0.02)
+        else:
+            return False
+        try:
+            user32.EmptyClipboard()
+            if not put(CF_DIB, dib):
+                return False
+            fmt_png = user32.RegisterClipboardFormatW("PNG")
+            if fmt_png and png:
+                put(fmt_png, png)
+            return True
+        finally:
             user32.CloseClipboard()
     except Exception:
         return False
