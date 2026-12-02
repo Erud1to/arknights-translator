@@ -67,6 +67,8 @@ FIX_ORIGIN = "직접 고침"     # 패널의 '고치기' 로 내 용어집에 �
 class App:
     def __init__(self):
         self.cfg = config.load()
+        # 사용자가 config.json 의 cover_ignore 에 적은 프로그램도 가림 판정에서 뺀다 (기본 목록에 더한다)
+        winutil.COVER_IGNORE_EXES |= {str(n).strip().lower() for n in self.cfg.get("cover_ignore") or [] if str(n).strip()}
         self.root = tk.Tk()
         self.root.title("명일방주 번역 오버레이")
         try:    # default= 라서 뒤에 뜨는 소식 창·팝업도 같은 아이콘을 쓴다

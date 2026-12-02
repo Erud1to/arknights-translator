@@ -403,6 +403,10 @@ def visible_fraction(
 
 
 SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+# 게임 위에 늘 떠 있지만 화면을 가리지 않는 투명 전체 화면 창을 만드는 프로그램. 공식 PC 클라이언트의
+# PlatformProcess.exe 가 게임과 같은 크기의 Qt 창('UIPlatform')을 맨 위에 두어, 안 거르면 번역이 '게임이 가려져 있음'
+# 으로 멈춘다. config.json 의 cover_ignore 로 더할 수 있다 (소문자 exe 이름)
+COVER_IGNORE_EXES = {"platformprocess.exe"}
 
 
 def covering_window(hwnd: int, rect: tuple[int, int, int, int], exclude: set[int]) -> str | None:
@@ -427,6 +431,8 @@ def covering_window(hwnd: int, rect: tuple[int, int, int, int], exclude: set[int
             return True        # 클릭 통과 창은 그래픽 드라이버의 오버레이 같은 투명한 창이다
         if window_class(cand) in SHELL_CLASSES:
             return True
+        if COVER_IGNORE_EXES and window_exe(cand).lower() in COVER_IGNORE_EXES:
+            return True        # 게임 런처가 게임 위에 두는 투명 창 (위 주석)
         other = frame_rect(cand)
         if not other or other[2] < 8 or other[3] < 8:
             return True

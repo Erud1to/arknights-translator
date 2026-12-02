@@ -48,6 +48,9 @@ DEFAULTS = {
     "matcher": "index",
     # 게임 창 제목에 이 글자가 있으면 그 창을 게임으로 본다 (기본 탐색이 못 찾을 때 쓰는 대비책. 비우면 쓰지 않음)
     "game_title": "",
+    # 게임 위에 떠 있어도 '게임을 가린 창'으로 세지 않을 프로그램 이름 (예: ["overlay.exe"]). 공식 클라이언트의
+    # PlatformProcess.exe 는 기본으로 뺀다. 번역이 '게임이 가려져 있음'으로 멈출 때 그 창의 프로그램 이름을 적는다
+    "cover_ignore": [],
     "panel_geometry": "",
     # peek: 누르고 있는 동안 번역문을 숨겨 원문을 본다. capture: 문제 화면 저장, shot: 번역이 얹힌 화면 한 장 캡처
     "hotkeys": {"translate": "ctrl+alt+t", "toggle": "ctrl+alt+h", "capture": "ctrl+alt+s",
